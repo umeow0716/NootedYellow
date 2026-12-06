@@ -418,6 +418,21 @@ std::string convert(const std::string &line, Ctx &ctx) {
 		return "(W)     sync.bar                             null";
 	if (std::regex_match(s, m, trailOpts))
 		s = trimRight(m[1]) + fixOpts(m[2]);
+	static const std::regex smov(R"(^\s*(\(W\)\s*)?smov\s+(\((8|16)\|M(0|8|16|24)\))\s+(r\[a0\.\d+\]<1>:\w+)\s+(\S+)\s+(0x[0-9A-Fa-f]+|\d+):uw$)");
+	if (std::regex_match(s, m, smov)) {
+		const unsigned width = std::stoul(m[3]);
+		const unsigned channel = std::stoul(m[4]);
+		const unsigned mask = parseNum(m[7]);
+		if (channel % width || mask >= (1U << width))
+			throw Fail {"unsupported smov channel mask: " + s};
+		const std::string flag = channel < 16 ? "f0.0" : "f0.1";
+		const std::string saved = "r" + std::to_string(ctx.tmp());
+		const std::string predicate = m[1].matched ? "(W&" : "(";
+		return "(W) mov (1|M0) " + saved + ".0<1>:uw " + flag + "<0;1,0>:uw\n" +
+		       "(W) mov (1|M0) " + flag + "<1>:uw " + std::to_string(mask << (channel % 16)) + ":uw\n" +
+		       predicate + "f0.0) mov " + m[2].str() + " " + m[5].str() + " " + m[6].str() + "\n" +
+		       "(W) mov (1|M0) " + flag + "<1>:uw " + saved + ".0<0;1,0>:uw";
+	}
 	// Ternary src regions: Gen12 has no vertical stride 2. <2;1> (width 2,
 	// row pitch 2) is contiguous, the same elements as <4;1>.
 	for (size_t p; (p = s.find("<2;1>")) != std::string::npos;)
