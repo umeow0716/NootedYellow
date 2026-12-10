@@ -24,6 +24,8 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 #include <kern/thread_call.h>
 #include "kern_vf_internal.hpp"
 
@@ -63,6 +65,8 @@ using NdrvPixelInfo = IOReturn (*)(IOService *, IODisplayModeID, IOIndex, IOPixe
 NdrvCurrentMode ndrvCurrentMode;
 NdrvPixelInfo ndrvPixelInfo;
 using SignalVbl = void (*)(void *pipe, void *);
+using SignalEvents = void (*)(void *machine);
+SignalEvents signalEvents;
 SignalVbl signalVbl;
 
 template <typename T>
@@ -100,6 +104,14 @@ void addPipe() {
 }
 
 // --- AGDC ----------------------------------------------------------------
+
+// WindowServer presents through the display pipe (IOPresentment transactions)
+// when the AGDC answers carry the timing and the colour stages below; the
+// presented surfaces go to the Looking Glass host. QEMU's own display then
+// stays as it was (nothing writes the firmware framebuffer). debug.nyiopep or
+// boot-arg nyiopep=0 turns it off; WindowServer reads it at its start.
+int iopEndPoint = 1;
+SYSCTL_INT(_debug, OID_AUTO, nyiopep, CTLFLAG_RW | CTLFLAG_LOCKED, &iopEndPoint, 0, "");
 
 struct VendorInfo { // kAGDCVendorInfo (1), 0x2c
     uint32_t version;
@@ -151,12 +163,74 @@ IOReturn agdcVendorAttribute(IOService *that, uint32_t attr, uint64_t *in, uint6
             at<uint32_t>(o, 0x04) = 0xffffffff;
             at<uint64_t>(o, 0x08) = 1 | 8;
             at<uint32_t>(o, 0xac) = 1;
-            *outSize = 0xb0;
+            // The current timing: IOPresentment's end point is its active
+            // size, and CoreDisplay commits no transaction to a 0x0 end point
+            // ("Invalid end point size"). Blanking as CVT reduced blanking;
+            // the rate is the vblank timer's.
+            IOService *fbs[20];
+            uint32_t n = pipeFramebuffers(fbs, 20);
+            IOService *svc = !iopEndPoint ? nullptr : fb < n && fbs[fb] ? fbs[fb] : iopDisplayFb;
+            IODisplayModeID mode = 0;
+            IOIndex depth = 0;
+            IOPixelInformation info {};
+            if (svc && ndrvCurrentMode && ndrvPixelInfo && ndrvCurrentMode(svc, &mode, &depth) == kIOReturnSuccess &&
+                ndrvPixelInfo(svc, mode, depth, kIOFBSystemAperture, &info) == kIOReturnSuccess && info.activeWidth &&
+                info.activeHeight) {
+                const uint32_t hBlank = 160, vBlank = max(info.activeHeight / 40, 8U);
+                const uint64_t clock = static_cast<uint64_t>(info.activeWidth + hBlank) * (info.activeHeight + vBlank) *
+                                       (1000000000ULL / max(nyNdrvPeriodNs(), 1ULL));
+                at<uint64_t>(o, 0x2c) = clock; // pixel clock, min, max (Hz)
+                at<uint64_t>(o, 0x34) = clock;
+                at<uint64_t>(o, 0x3c) = clock;
+                at<uint32_t>(o, 0x44) = info.activeWidth;
+                at<uint32_t>(o, 0x48) = hBlank;
+                at<uint32_t>(o, 0x4c) = 48;
+                at<uint32_t>(o, 0x50) = 32;
+                at<uint32_t>(o, 0x54) = info.activeHeight;
+                at<uint32_t>(o, 0x58) = vBlank;
+                at<uint32_t>(o, 0x5c) = 3;
+                at<uint32_t>(o, 0x60) = 5;
+            }
+                    *outSize = 0xb0;
             return kIOReturnSuccess;
         }
         case 0x711: { // getDisplayPipeCapabilityExtended (AGDCFBGetExtendedCapability_t, 0x196c)
             if (!o || have < 0x196c || !in || inSize < 0xc) return kIOReturnBadArgument;
             uint32_t fb = at<uint32_t>(in, 0), feature = at<uint32_t>(in, 4);
+            // CSC (1), gamma (2) and linearization (4) as AppleIntelFramebufferController
+            // answers them for an external display: without them CoreDisplay runs
+            // each frame through its GPU fallback pass before the flip.
+            if (iopEndPoint && (feature == 1 || feature == 2 || feature == 4)) {
+                bzero(o, 0x196c);
+                at<uint32_t>(o, 0) = fb;
+                at<uint32_t>(o, 4) = feature;
+                at<uint32_t>(o, 8) = 1;
+                auto *e = o + 0xc;
+                const float frameMs = 1000.0f * static_cast<float>(nyNdrvPeriodNs()) / 1e9f;
+                if (feature == 1) {
+                    at<uint32_t>(e, 0x00) = 5;
+                    at<uint32_t>(e, 0x10) = 8;
+                    at<uint32_t>(e, 0x20) = 0x30700;
+                    at<float>(e, 0x24) = -1.0f;
+                    at<float>(e, 0x28) = 1.0f;
+                } else {
+                    // Two entries, the second table based (type 1, Intel's
+                    // configuration ID), as for a display with both stages.
+                    at<uint32_t>(o, 8) = 2;
+                    for (uint32_t k = 0; k < 2; k++, e += 0x32c) {
+                        at<uint32_t>(e, 0x00) = (feature == 2 ? 0x101001 : 0x100001) | 4; // 4: atomic application
+                        at<uint64_t>(e, 0x04) = 1;                          // plane 0
+                        at<float>(e, 0x0c) = feature == 2 ? frameMs * 3 : frameMs; // non-atomic application period
+                        at<uint32_t>(e, 0x10) = k ? 1 : feature == 2 ? 0x10 : 8;
+                        if (k) at<uint64_t>(e, 0x18) = feature == 2 ? 0x80868a5000020010ULL : 0x80868a5000020001ULL;
+                        at<float>(e, 0x20) = 0.0f;
+                        at<float>(e, 0x24) = 1.0f;
+                        at<uint32_t>(e, 0x28) = 0x400;                        // entries
+                    }
+                }
+                *outSize = 0x196c;
+                return kIOReturnSuccess;
+            }
             if (feature != 0x10) return kIOReturnUnsupported; // only the (required) plane scaler
             bzero(o, 0x196c);
             at<uint32_t>(o, 0) = fb;
@@ -253,6 +327,7 @@ void tryBringUp() {
 
 namespace {
 extern struct sysctl_oid sysctl__debug_nyiopstat;
+extern struct sysctl_oid sysctl__debug_nyiopep;
 }
 
 void nyIopAcceleratorReady(void *accel) {
@@ -262,6 +337,8 @@ void nyIopAcceleratorReady(void *accel) {
         registered = true;
         sysctl_register_oid(&sysctl__debug_nyiop);
         sysctl_register_oid(&sysctl__debug_nyiopstat);
+        sysctl_register_oid(&sysctl__debug_nyiopep);
+        PE_parse_boot_argn("nyiopep", &iopEndPoint, sizeof(iopEndPoint));
     }
     tryBringUp();
 }
@@ -357,6 +434,12 @@ bool nyIopPlatformFunction(IOService *fb, const OSSymbol *fn, void *p1, void *p2
 void nyIopVblank(IOService *fb) {
     if (!iopPipeAdded || fb != iopDisplayFb || !signalVbl) return;
     auto *dm = at<void *>(iopAccel, kAccelDisplayMachine);
+    // A transaction waits for its barrier event (the GPU work drawing its
+    // surfaces) by a display machine event interrupt, which the native
+    // accelerator raises from its stamp interrupt and the VF's never does:
+    // poll the events each vblank (flips latch at vblank anyway). Without it
+    // the first unfinished barrier stalls the pipe and WindowServer with it.
+    if (signalEvents) signalEvents(dm);
     uint32_t n = at<uint32_t>(dm, kMachinePipeCount);
     for (uint32_t i = 0; i < n; i++) {
         auto *pipe = at<uint8_t *>(dm, kMachinePipes + i * 8);
@@ -364,8 +447,75 @@ void nyIopVblank(IOService *fb) {
     }
 }
 
+// The surface each completed transaction presented, for the Looking Glass
+// host to copy itself (one GPU copy, no ScreenCaptureKit). WindowServer's
+// surfaces are private to it: root and the Looking Glass host may look up the
+// recently presented ones.
+namespace {
+using GetPlaneSurface = void *(*)(void *, uint32_t, uint32_t);
+using GetSurfaceID = uint32_t (*)(void *);
+using FindSurface = void *(*)(uint8_t *, uint32_t, void *, void *);
+GetPlaneSurface getPlaneSurface;
+GetSurfaceID getSurfaceID;
+mach_vm_address_t orgCompleteTransaction, orgFindSurface;
+constexpr size_t kPresentedIDs = 8;
+_Atomic(uint32_t) presentedIDs[kPresentedIDs];
+uint32_t presentedNext;
+
+void wrapCompleteTransaction(void *pipe, void *txn) {
+    if (iopEndPoint && getPlaneSurface && getSurfaceID) {
+        if (auto *surface = getPlaneSurface(txn, 0, 0)) {
+            uint32_t id = getSurfaceID(surface);
+            bool known = false;
+            for (auto &k : presentedIDs) known |= k == id;
+            if (!known) presentedIDs[presentedNext++ % kPresentedIDs] = id;
+            nyNdrvPublishPresented(id);
+        }
+    }
+    FunctionCast(wrapCompleteTransaction, orgCompleteTransaction)(pipe, txn);
+}
+
+// IOSurfaceRoot::find_surface (lock held by the callers): IOSurfaceRoot keeps
+// surfaces by ID at +0xd0, the count at +0xd8 (25G342).
+void *wrapFindSurface(uint8_t *root, uint32_t id, void *task, void *client) {
+    void *surface = FunctionCast(wrapFindSurface, orgFindSurface)(root, id, task, client);
+    if (surface || !id || !getSurfaceID) return surface;
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        char name[64] {};
+        proc_selfname(name, sizeof(name));
+        if (strcmp(name, "looking-glass-host")) return nullptr;
+    }
+    bool presentedID = false;
+    for (auto &k : presentedIDs) presentedID |= k == id;
+    if (!presentedID || id >= *reinterpret_cast<uint32_t *>(root + 0xd8)) return nullptr;
+    surface = (*reinterpret_cast<void ***>(root + 0xd0))[id];
+    return surface && getSurfaceID(surface) == id ? surface : nullptr;
+}
+} // namespace
+
+void nyIopSurfaceKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size) {
+    getSurfaceID = p.solveSymbol<GetSurfaceID>(index, "__ZNK9IOSurface12getSurfaceIDEv", address, size);
+    p.clearError();
+    KernelPatcher::RouteRequest r {"__ZN13IOSurfaceRoot12find_surfaceEjP4taskP23IOSurfaceRootUserClient", wrapFindSurface,
+        orgFindSurface};
+    bool ok = getSurfaceID && p.routeMultiple(index, &r, 1, address, size);
+    p.clearError();
+    SYSLOG("nyellow", "IOP: presented surface lookup %d", ok);
+}
+
 void nyIopFamilyKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size) {
+    getPlaneSurface =
+        p.solveSymbol<GetPlaneSurface>(index, "__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj", address, size);
+    p.clearError();
+    KernelPatcher::RouteRequest complete {"__ZN18IOAccelDisplayPipe19completeTransactionEP30IOAccelDisplayPipeTransaction2",
+        wrapCompleteTransaction, orgCompleteTransaction};
+    SYSLOG("nyellow", "IOP: presented surface capture %d",
+        getPlaneSurface && p.routeMultiple(index, &complete, 1, address, size));
+    p.clearError();
     signalVbl = p.solveSymbol<SignalVbl>(index, "__ZN18IOAccelDisplayPipe18signalVBLInterruptEPv", address, size);
+    p.clearError();
+    signalEvents =
+        p.solveSymbol<SignalEvents>(index, "__ZN21IOAccelDisplayMachine20signalEventInterruptEv", address, size);
     p.clearError();
 }
 

@@ -120,6 +120,8 @@ extern void *gVfHardwareGuc;
 extern void *gVfAccelerator;
 // IOPresentment bring-up (kern_iop.cpp): the VF accelerator has started.
 void nyIopAcceleratorReady(void *accel);
+uint64_t nyNdrvPeriodNs(); // the display's current vblank period
+void nyNdrvPublishPresented(uint32_t surfaceID); // NYCursor selector 1
 void nyIopFamilyKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 
 extern OSObject *gVfStopMemoryManager;

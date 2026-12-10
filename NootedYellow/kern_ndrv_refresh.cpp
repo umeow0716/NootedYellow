@@ -16,6 +16,7 @@ void nyIopVblank(IOService *fb);
 void nyIopNdrvKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size);
 bool nyIopPlatformFunction(IOService *fb, const OSSymbol *fn, void *p1, void *p2, void *p3, void *p4, IOReturn *ret);
 void nyIopAgdcKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size);
+void nyIopSurfaceKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size);
 
 // V399: the hardware cursor WindowServer drives (V353) is handed to the
 // Looking Glass host, as Windows hands it to an indirect display driver
@@ -57,6 +58,16 @@ IOBufferMemoryDescriptor *cursorMemory;
 NYCursorShared *cursorShared;
 IOSimpleLock *cursorLock;
 int cursorEvent; // wait channel
+// The surface WindowServer last presented (IOPresentment transactions):
+// (seq << 32) | IOSurface ID, for a capture that copies it itself.
+_Atomic(uint64_t) presented;
+int presentEvent;
+} // namespace
+
+void nyNdrvPublishPresented(uint32_t surfaceID) {
+    uint64_t old = presented;
+    presented = ((old >> 32) + 1) << 32 | surfaceID;
+    thread_wakeup(&presentEvent);
 }
 
 IOReturn NYCursor::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
@@ -76,8 +87,22 @@ IOReturn NYCursor::newUserClient(task_t owningTask, void *securityID, UInt32 typ
 
 // selector 0: wait(last seq, timeout ms) -> seq. Returns at once when seq is
 // already past last, else when it changes or the timeout passes.
+// selector 1: waitPresented(last seq, timeout ms) -> seq, IOSurface ID of
+// the surface WindowServer last presented; as selector 0.
 IOReturn NYCursorUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     IOExternalMethodDispatch *, OSObject *, void *) {
+    if (selector == 1 && args->scalarInputCount == 2 && args->scalarOutputCount == 2) {
+        uint64_t deadline;
+        clock_interval_to_deadline(static_cast<uint32_t>(min(args->scalarInput[1], 1000ULL)), kMillisecondScale,
+            &deadline);
+        assert_wait_deadline(&presentEvent, THREAD_ABORTSAFE, deadline);
+        if ((presented >> 32) != args->scalarInput[0]) thread_wakeup(&presentEvent);
+        thread_block(THREAD_CONTINUE_NULL);
+        uint64_t p = presented;
+        args->scalarOutput[0] = p >> 32;
+        args->scalarOutput[1] = static_cast<uint32_t>(p);
+        return kIOReturnSuccess;
+    }
     if (selector != 0 || !cursorShared || args->scalarInputCount != 2 || args->scalarOutputCount != 1)
         return kIOReturnBadArgument;
     uint64_t deadline;
@@ -110,10 +135,12 @@ const char *ndrvPaths[] {"/System/Library/Extensions/IONDRVSupport.kext/IONDRVSu
 const char *iofbPaths[] {"/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily"};
 const char *agdcPaths[] {"/System/Library/Extensions/AppleGraphicsControl.kext/Contents/PlugIns/"
                          "AppleGraphicsDeviceControl.kext/Contents/MacOS/AppleGraphicsDeviceControl"};
+const char *surfacePaths[] {"/System/Library/Extensions/IOSurface.kext/Contents/MacOS/IOSurface"};
 KernelPatcher::KextInfo kexts[] {
     {"com.apple.iokit.IOGraphicsFamily", iofbPaths, arrsize(iofbPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
     {"com.apple.iokit.IONDRVSupport", ndrvPaths, arrsize(ndrvPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
     {"com.apple.AppleGraphicsDeviceControl", agdcPaths, arrsize(agdcPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+    {"com.apple.iokit.IOSurface", surfacePaths, arrsize(surfacePaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 };
 
 // Display refresh; boot-arg nyrefresh=<Hz> (24-240), default 120: at 144 Hz a
@@ -546,6 +573,8 @@ void maybeStart() {
 }
 } // namespace
 
+uint64_t nyNdrvPeriodNs() { return kPeriodNs; }
+
 void NDRVRefresh::init() {
     uint32_t hz = 0;
     if (PE_parse_boot_argn("nyrefresh", &hz, sizeof(hz)) && hz >= 24 && hz <= 240) {
@@ -574,6 +603,10 @@ bool NDRVRefresh::processKext(KernelPatcher &p, size_t index, mach_vm_address_t 
     }
     if (index == kexts[2].loadIndex) {
         nyIopAgdcKext(p, index, address, size);
+        return true;
+    }
+    if (index == kexts[3].loadIndex) {
+        nyIopSurfaceKext(p, index, address, size);
         return true;
     }
     if (index != kexts[1].loadIndex) return false;
