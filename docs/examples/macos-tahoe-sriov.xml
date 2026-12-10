@@ -66,9 +66,11 @@
     </disk>
 
     <controller type="pci" index="0" model="pcie-root"/>
+    <!-- The virtio display's port: not hot-pluggable, or macOS offers to
+         power the display off from an ExpressCard menu bar item. -->
     <controller type="pci" index="1" model="pcie-root-port">
       <model name="pcie-root-port"/>
-      <target chassis="1" port="0x10"/>
+      <target chassis="1" port="0x10" hotplug="off"/>
       <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x0"/>
     </controller>
     <controller type="sata" index="0">
