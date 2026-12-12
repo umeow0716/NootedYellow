@@ -328,6 +328,7 @@ void tryBringUp() {
 namespace {
 extern struct sysctl_oid sysctl__debug_nyiopstat;
 extern struct sysctl_oid sysctl__debug_nyiopep;
+extern struct sysctl_oid sysctl__debug_nyiopsurf;
 }
 
 void nyIopAcceleratorReady(void *accel) {
@@ -338,6 +339,7 @@ void nyIopAcceleratorReady(void *accel) {
         sysctl_register_oid(&sysctl__debug_nyiop);
         sysctl_register_oid(&sysctl__debug_nyiopstat);
         sysctl_register_oid(&sysctl__debug_nyiopep);
+        sysctl_register_oid(&sysctl__debug_nyiopsurf);
         PE_parse_boot_argn("nyiopep", &iopEndPoint, sizeof(iopEndPoint));
     }
     tryBringUp();
@@ -447,33 +449,57 @@ void nyIopVblank(IOService *fb) {
     }
 }
 
-// The surface each completed transaction presented, for the Looking Glass
-// host to copy itself (one GPU copy, no ScreenCaptureKit). WindowServer's
+// The surface each transaction presents, for the Looking Glass host to copy
+// itself (one GPU copy, no ScreenCaptureKit), handed over as the transaction
+// is performed (its barrier passed: the frame is drawn). WindowServer's
 // surfaces are private to it: root and the Looking Glass host may look up the
-// recently presented ones.
+// recently presented ones. (CoreDisplay sets no dirty rects on these.)
 namespace {
 using GetPlaneSurface = void *(*)(void *, uint32_t, uint32_t);
 using GetSurfaceID = uint32_t (*)(void *);
-using FindSurface = void *(*)(uint8_t *, uint32_t, void *, void *);
 GetPlaneSurface getPlaneSurface;
 GetSurfaceID getSurfaceID;
-mach_vm_address_t orgCompleteTransaction, orgFindSurface;
+mach_vm_address_t orgPerformTransaction, orgTxQueue, orgFindSurface;
 constexpr size_t kPresentedIDs = 8;
 _Atomic(uint32_t) presentedIDs[kPresentedIDs];
 uint32_t presentedNext;
+// debug.nyiopsurf: queued -> performed (barrier wait) time, us
+uint64_t lastQueued, queueSum, queueMax;
+uint32_t queueN, surfFrames;
 
-void wrapCompleteTransaction(void *pipe, void *txn) {
+uint64_t wrapTxQueue(void *pipe, void *txn) {
+    lastQueued = mach_absolute_time();
+    return FunctionCast(wrapTxQueue, orgTxQueue)(pipe, txn);
+}
+
+uint64_t wrapPerformTransaction(void *pipe, void *txn) {
+    if (lastQueued) {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time() - lastQueued, &ns);
+        queueSum += ns / 1000, queueMax = max(queueMax, ns / 1000), queueN++;
+        lastQueued = 0;
+    }
     if (iopEndPoint && getPlaneSurface && getSurfaceID) {
         if (auto *surface = getPlaneSurface(txn, 0, 0)) {
             uint32_t id = getSurfaceID(surface);
             bool known = false;
             for (auto &k : presentedIDs) known |= k == id;
             if (!known) presentedIDs[presentedNext++ % kPresentedIDs] = id;
+            surfFrames++;
             nyNdrvPublishPresented(id);
         }
     }
-    FunctionCast(wrapCompleteTransaction, orgCompleteTransaction)(pipe, txn);
+    return FunctionCast(wrapPerformTransaction, orgPerformTransaction)(pipe, txn);
 }
+
+int surfStatSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "frames=%u queue->perform avg=%lluus max=%lluus (n=%u)", surfFrames,
+        queueN ? queueSum / queueN : 0, queueMax, queueN);
+    if (req->oldptr) queueSum = queueMax = 0, queueN = 0; // per read (not the size query)
+    return SYSCTL_OUT(req, buf, n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nyiopsurf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, surfStatSysctl, "A", "");
 
 // IOSurfaceRoot::find_surface (lock held by the callers): IOSurfaceRoot keeps
 // surfaces by ID at +0xd0, the count at +0xd8 (25G342).
@@ -493,6 +519,13 @@ void *wrapFindSurface(uint8_t *root, uint32_t id, void *task, void *client) {
 }
 } // namespace
 
+void nyIopIclKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size) {
+    KernelPatcher::RouteRequest perform {"__ZN18IGAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2",
+        wrapPerformTransaction, orgPerformTransaction};
+    SYSLOG("nyellow", "IOP: presented surface capture %d", p.routeMultiple(index, &perform, 1, address, size));
+    p.clearError();
+}
+
 void nyIopSurfaceKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size) {
     getSurfaceID = p.solveSymbol<GetSurfaceID>(index, "__ZNK9IOSurface12getSurfaceIDEv", address, size);
     p.clearError();
@@ -507,10 +540,9 @@ void nyIopFamilyKext(KernelPatcher &p, size_t index, mach_vm_address_t address, 
     getPlaneSurface =
         p.solveSymbol<GetPlaneSurface>(index, "__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj", address, size);
     p.clearError();
-    KernelPatcher::RouteRequest complete {"__ZN18IOAccelDisplayPipe19completeTransactionEP30IOAccelDisplayPipeTransaction2",
-        wrapCompleteTransaction, orgCompleteTransaction};
-    SYSLOG("nyellow", "IOP: presented surface capture %d",
-        getPlaneSurface && p.routeMultiple(index, &complete, 1, address, size));
+    KernelPatcher::RouteRequest queue {"__ZN18IOAccelDisplayPipe17transaction_queueEP30IOAccelDisplayPipeTransaction2",
+        wrapTxQueue, orgTxQueue};
+    p.routeMultiple(index, &queue, 1, address, size);
     p.clearError();
     signalVbl = p.solveSymbol<SignalVbl>(index, "__ZN18IOAccelDisplayPipe18signalVBLInterruptEPv", address, size);
     p.clearError();

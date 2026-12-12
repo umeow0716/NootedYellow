@@ -122,6 +122,7 @@ extern void *gVfAccelerator;
 void nyIopAcceleratorReady(void *accel);
 uint64_t nyNdrvPeriodNs(); // the display's current vblank period
 void nyNdrvPublishPresented(uint32_t surfaceID); // NYCursor selector 1
+void nyIopIclKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size);
 void nyIopFamilyKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 
 extern OSObject *gVfStopMemoryManager;

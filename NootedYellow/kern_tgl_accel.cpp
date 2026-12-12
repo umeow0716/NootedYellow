@@ -1034,6 +1034,8 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 		        icl ? NYBinaryIdentity::iclPayloadUuid : NYBinaryIdentity::tglVfPayloadUuid))
 			return disable(icl ? "Unsupported AppleIntelICLGraphics build" : "Unsupported AppleIntelTGLGraphics build");
 		auto *activeKext = icl ? &kextICLHW : (kextG11HWTA.loadIndex == index) ? &kextG11HWTA : &kextG11HWT;
+		if (icl)
+			nyIopIclKext(patcher, index, address, size);
 		SYSLOG("nyellow", "init AppleIntelTGLGraphics (HW accelerator)");
 		if (!NYellow::callback->setRMMIOIfNecessary())
 			return disable("Cannot map TGL accelerator BAR0");
