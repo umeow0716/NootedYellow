@@ -190,19 +190,60 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 	// instructions of its kernel (instruction base + kernel start pointer).
 	static uint32_t kernelDumps = 0;
 	uint32_t media[256];
-	if (entry.engineClass == 0 && hungBatch && kernelDumps < 4 && vfPpgttRead(root, hungBatch, media, 256)) {
-		uint64_t dynamicBase = 0, instructionBase = 0, surfaceBase = 0;
+	if (entry.engineClass == 0 && hungBatch && kernelDumps < 8 && vfPpgttRead(root, hungBatch, media, 256)) {
+		// Which PIPE_CONTROL post-sync writes of the hung batch landed: the hang
+		// is after the last one that did.
+		for (uint32_t i = 0; i + 5 < 256; i++) {
+			if (media[i] != 0x7A000204 || !(media[i + 1] & (1U << 14)) || (media[i + 2] & 7))
+				continue;
+			const uint64_t at = media[i + 2] | (static_cast<uint64_t>(media[i + 3] & 0xFFFF) << 32);
+			uint32_t got[2] {};
+			const bool read = vfPpgttRead(root, at, got, 2);
+			SYSLOG("nyellow", "V295: id=%u +%03x PIPE_CONTROL write %llx want %08x got %08x read=%d", id, i * 4,
+			       static_cast<unsigned long long>(at), media[i + 4], got[0], read);
+		}
+		// Batches after the context's first rely on the bases it programmed.
+		uint64_t dynamicBase = entry.iclBases[2], instructionBase = entry.iclBases[3], surfaceBase = entry.iclBases[1], indirectBase = entry.iclBases[4];
 		for (uint32_t i = 0; i + 4 < 256; i++) {
 			if ((media[i] & 0xFFFF0000) == 0x61010000 && i + 12 < 256) {
 				surfaceBase = (media[i + 4] | (static_cast<uint64_t>(media[i + 5]) << 32)) & ~0xFFFULL;
 				dynamicBase = (media[i + 6] | (static_cast<uint64_t>(media[i + 7]) << 32)) & ~0xFFFULL;
 				instructionBase = (media[i + 10] | (static_cast<uint64_t>(media[i + 11]) << 32)) & ~0xFFFULL;
+				indirectBase = (media[i + 8] | (static_cast<uint64_t>(media[i + 9]) << 32)) & ~0xFFFULL;
 				SYSLOG("nyellow", "V295: id=%u SBA len=%u dynamic=%llx instruction=%llx", id, media[i] & 0xFF,
 				       static_cast<unsigned long long>(dynamicBase), static_cast<unsigned long long>(instructionBase));
 			} else if (media[i] == 0x70020002 && dynamicBase && instructionBase) {
+				// The walker selects its descriptor (GPGPU_WALKER dw1) from the loaded table.
+				uint32_t index = 0, payloadLength = 0, payloadStart = 0;
+				for (uint32_t j = i + 4; j + 3 < 256; j++)
+					if (media[j] == 0x7105000d) {
+						index = media[j + 1] & 0x3F;
+						payloadLength = media[j + 2];
+						payloadStart = media[j + 3];
+						break;
+					}
+				// The walker's thread payload (cross-thread data, then per-thread data).
+				uint32_t payload[64];
+				if (kernelDumps < 2 && indirectBase && payloadLength &&
+				    vfPpgttRead(root, indirectBase + payloadStart, payload, 64)) {
+					for (uint32_t k = 0; k < 64 && k * 4 < payloadLength; k += 8)
+						SYSLOG("nyellow", "V295: id=%u payload+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", id, k * 4,
+						       payload[k], payload[k + 1], payload[k + 2], payload[k + 3], payload[k + 4], payload[k + 5],
+						       payload[k + 6], payload[k + 7]);
+					// 64-bit GPU pointers in the payload (stateless buffers) whose page is not mapped.
+					for (uint32_t k = 0; k + 1 < 64 && k * 4 < payloadLength; k += 2) {
+						const uint64_t va = payload[k] | (static_cast<uint64_t>(payload[k + 1]) << 32);
+						if (va < 0x40000000ULL || va >> 48)
+							continue;
+						if (!(vfPpgttLeaf(root, va & ~0xFFFULL) & 0x7FFFFFF000ULL))
+							SYSLOG("nyellow", "V295: id=%u payload+%03x pointer %llx NOT MAPPED", id, k * 4,
+							       static_cast<unsigned long long>(va));
+					}
+				}
 				uint32_t idt[8], isa[64];
-				if (!vfPpgttRead(root, dynamicBase + media[i + 3], idt, 8))
+				if (!vfPpgttRead(root, dynamicBase + media[i + 3] + index * 32, idt, 8))
 					break;
+				SYSLOG("nyellow", "V295: id=%u descriptor %u", id, index);
 				SYSLOG("nyellow", "V295: id=%u IDT %08x %08x %08x %08x %08x %08x %08x %08x", id, idt[0], idt[1], idt[2],
 				       idt[3], idt[4], idt[5], idt[6], idt[7]);
 				// V308: the walker's binding table: each surface and how many of its pages are mapped.
@@ -214,21 +255,41 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 							continue;
 						const uint64_t surface = ss[8] | (static_cast<uint64_t>(ss[9] & 0xFFFF) << 32);
 						const uint32_t height = ((ss[2] >> 16) & 0x3FFF) + 1, pitch = (ss[3] & 0x3FFFF) + 1;
-						const uint64_t bytes = static_cast<uint64_t>(pitch) * (((ss[0] >> 12) & 3) == 3 ? (height + 31) & ~31U : height);
-						uint32_t pages = 0, holes = 0;
-						uint64_t firstHole = 0;
-						for (uint64_t at = surface & ~0xFFFULL; at < surface + bytes && pages < 4096; at += PAGE_SIZE, pages++)
-							if (!(vfPpgttLeaf(root, at) & 0x7FFFFFF000ULL) && !holes++) firstHole = at; // absent or scratch-at-0
+						uint64_t bytes = static_cast<uint64_t>(pitch) * (((ss[0] >> 12) & 3) == 3 ? (height + 31) & ~31U : height);
+						// SURFTYPE_BUFFER: width/height/depth hold the size - 1.
+						if ((ss[0] >> 29) == 4)
+							bytes = ((static_cast<uint64_t>((ss[3] >> 21) & 0x7FF) << 21) | ((ss[2] >> 16 & 0x3FFF) << 7) | (ss[2] & 0x7F)) + 1;
+						uint32_t pages = 0, holes = 0, readOnly = 0, repeats = 0;
+						uint64_t firstHole = 0, firstRo = 0, roPte = 0, firstRepeat = 0, repeatPte = 0, last = 0;
+						for (uint64_t at = surface & ~0xFFFULL; at < surface + bytes && pages < 4096; at += PAGE_SIZE, pages++) {
+							const uint64_t leaf = vfPpgttLeaf(root, at);
+							if (!(leaf & 0x7FFFFFF000ULL) && !holes++) firstHole = at; // absent or scratch-at-0
+							// A write to a read-only (dummy) PTE faults like an absent one.
+							if ((leaf & 0x7FFFFFF000ULL) && !(leaf & 2) && !readOnly++) firstRo = at, roPte = leaf;
+							// Apple's dummy maps every unmapped page to one physical page.
+							if ((leaf & 0x7FFFFFF000ULL) && (leaf & 0x7FFFFFF000ULL) == (last & 0x7FFFFFF000ULL) && !repeats++)
+								firstRepeat = at, repeatPte = leaf;
+							last = leaf;
+						}
 						SYSLOG("nyellow", "V308: id=%u bt[%u] ss %08x %08x %08x %08x surface %llx pages=%u unmapped=%u first=%llx", id, e,
 						       ss[0], ss[1], ss[2], ss[3], static_cast<unsigned long long>(surface), pages, holes,
 						       static_cast<unsigned long long>(firstHole));
+						if (readOnly || repeats)
+							SYSLOG("nyellow", "V308: id=%u bt[%u] read-only=%u first %llx pte %llx; repeated-page=%u first %llx pte %llx; last pte %llx", id, e,
+							       readOnly, static_cast<unsigned long long>(firstRo), static_cast<unsigned long long>(roPte), repeats,
+							       static_cast<unsigned long long>(firstRepeat), static_cast<unsigned long long>(repeatPte),
+							       static_cast<unsigned long long>(last));
 					}
-				if (!vfPpgttRead(root, instructionBase + (idt[0] & ~0x3FU), isa, 64))
-					break;
 				kernelDumps++;
-				for (uint32_t k = 0; k < 64; k += 8)
-					SYSLOG("nyellow", "V295: id=%u isa+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", id, k * 4, isa[k],
-					       isa[k + 1], isa[k + 2], isa[k + 3], isa[k + 4], isa[k + 5], isa[k + 6], isa[k + 7]);
+				// The kernel (up to 4 KiB), once per boot.
+				const uint32_t chunks = kernelDumps <= 2 ? 16 : 1;
+				for (uint32_t c = 0; c < chunks; c++) {
+					if (!vfPpgttRead(root, instructionBase + (idt[0] & ~0x3FU) + c * 256, isa, 64))
+						break;
+					for (uint32_t k = 0; k < 64; k += 8)
+						SYSLOG("nyellow", "V295: id=%u isa+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", id, c * 256 + k * 4,
+						       isa[k], isa[k + 1], isa[k + 2], isa[k + 3], isa[k + 4], isa[k + 5], isa[k + 6], isa[k + 7]);
+				}
 				break;
 			}
 		}
@@ -305,11 +366,39 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 	}
 	// Producer-redirected semaphore waits (V348) shortly before the head: who
 	// was to write the awaited stamp, and how far did it get?
-	if (ring && (head & ~7U) < 0x4000) {
-		const uint32_t at = (head & 0x3FFFC) / 4;
+	// RING_HEAD bits 31:21 count wraps; the 16 KiB ring offset is bits 13:2.
+	if (ring) {
+		const uint32_t at = (head & 0x3FFC) / 4 < 0x1000 - 16 ? (head & 0x3FFC) / 4 : 0x1000 - 16;
 		for (uint32_t i = at >= 24 ? at - 24 : 0; i < at + 16; i += 8)
 			SYSLOG("nyellow", "ICLRING: id=%u +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", id, i * 4, ring[i], ring[i + 1], ring[i + 2],
 			       ring[i + 3], ring[i + 4], ring[i + 5], ring[i + 6], ring[i + 7]);
+		// The prologue's ring-head PIPE_CONTROL writes PPGTT 0x40000000.
+		SYSLOG("nyellow", "ICLRINGADDR: id=%u prologue write 40000000 leaf %llx", id,
+		       static_cast<unsigned long long>(vfPpgttLeaf(root & 0x7FFFFFF000ULL, 0x40000000ULL)));
+		// Every memory operand of the ring commands around the head: a PPGTT
+		// one not mapped in this context faults the command streamer (CAT).
+		for (uint32_t i = at >= 24 ? at - 24 : 0; i + 3 < at + 16; i++) {
+			const uint32_t dw = ring[i];
+			uint64_t addr = 0;
+			bool ggtt = false;
+			if ((dw & 0xFFFF00FFU) == 0x7A000004U) { // PIPE_CONTROL with a post-sync write
+				if (!(ring[i + 1] & (3U << 14)))
+					continue;
+				addr = (ring[i + 2] & ~3U) | (static_cast<uint64_t>(ring[i + 3] & 0xFFFF) << 32);
+				ggtt = ring[i + 1] & (1U << 24);
+			} else if ((dw & 0xFF8000FFU) == 0x0E000002U) { // MI_SEMAPHORE_WAIT
+				addr = (ring[i + 2] & ~3U) | (static_cast<uint64_t>(ring[i + 3] & 0xFFFF) << 32);
+				ggtt = dw & (1U << 22);
+			} else if ((dw & 0xFF8000FCU) == 0x10000000U || (dw & 0xFF8000FFU) == 0x12000002U) { // MI_STORE_DATA_IMM, SRM
+				addr = (ring[(dw >> 23) == 0x20 ? i + 1 : i + 2] & ~3U) | (static_cast<uint64_t>(ring[(dw >> 23) == 0x20 ? i + 2 : i + 3] & 0xFFFF) << 32);
+				ggtt = dw & (1U << 22);
+			} else {
+				continue;
+			}
+			const uint64_t leaf = ggtt ? 0 : vfPpgttLeaf(root & 0x7FFFFFF000ULL, addr & ~0xFFFULL);
+			SYSLOG("nyellow", "ICLRINGADDR: id=%u +%03x %08x -> %s %llx%s", id, i * 4, dw, ggtt ? "GGTT" : "PPGTT",
+			       static_cast<unsigned long long>(addr), ggtt ? "" : (leaf & 0x7FFFFFF000ULL) ? " mapped" : " NOT MAPPED");
+		}
 		for (uint32_t i = at >= 24 ? at - 24 : 0; i < at + 8; i++) {
 			if (ring[i] == 0x0E009002 && entry.stampBacking) {
 				// Wait on the task's shared stamp slot (advanced by the CPU merge).
@@ -348,13 +437,23 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 				SYSLOG("nyellow", "ICLWAITHANG: id=%u ring +%x waits %x >= %x: producer id=%u class=%u slot=%x pending %u [%x..%x] redirected=%u head=%x tail=%x",
 				       id, i * 4, address, value, c, o.engineClass, now, o.pendingStampCount, first, last, o.stampRedirected,
 				       oregs ? oregs[5] : 0, oregs ? oregs[7] : 0);
+				// The waiter only starves; the producer's pending batch is the hang.
+				static bool inProducer = false;
+				static uint32_t producerDumps = 0;
+				if (!inProducer && producerDumps < 2 && o.pendingStampCount) {
+					producerDumps++;
+					inProducer = true;
+					vfDumpResetContext(c, getterAddress);
+					inProducer = false;
+				}
 			}
 			if (!known)
 				SYSLOG("nyellow", "ICLWAITHANG: id=%u ring +%x waits %x >= %x: no producer context", id, i * 4, address, value);
 		}
 	}
-	if (ring && (head & ~7U) < 0x4000) {
-		const uint32_t at = (head & 0x3FFFC) / 4;
+	// RING_HEAD bits 31:21 count wraps; the 16 KiB ring offset is bits 13:2.
+	if (ring) {
+		const uint32_t at = (head & 0x3FFC) / 4 < 0x1000 - 16 ? (head & 0x3FFC) / 4 : 0x1000 - 16;
 		const uint32_t from = at >= 8 ? at - 8 : 0;
 		for (uint32_t i = from; i < from + 16; i += 8)
 			SYSLOG("nyellow", "V270: ring +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4,
@@ -452,7 +551,41 @@ bool TglAccel::vfCtbGucToHostAction(void *that, uint32_t *message) {
 			SYSLOG("nyellow", "V331: GuC memory CAT error for context id=%u", message[2]);
 		gVfCatContext = message[2]; // walked at the next submission (thread context)
 		if (catTotal <= 4)
-			vfDumpPpgttRanges("GuC memory CAT error", 2000);
+			vfDumpPpgttRanges("GuC memory CAT error", 5000);
+		// The faulting context's batch, walker, kernel and unmapped pointers, now:
+		// the context is banned below and a CAT on RCS can take the host's GuC down.
+		if (catTotal <= 2 && callback)
+			vfDumpResetContext(message[2], callback->vfSharedMappedBufferGetVirtualAddress);
+		// Every redirected context's completed/pending stamps against its shared
+		// slot (V345): a slot past a busy context's limit completed its work early.
+		if (catTotal <= 2)
+			vfMergeRedirectedStamps(true);
+		// GuC names the context it saw on the engine; the faulting work may be
+		// another one still in flight (the named one was twice only waiting).
+		if (catTotal <= 2 && callback && gVfContexts) {
+			// The producer at the head of a semaphore chain has the most pending
+			// submissions (run 15: 86 vs 1 for each waiter); dump the top two.
+			uint32_t top[2] = {~0U, ~0U};
+			for (uint32_t c = 0; c < gVfContextCapacity; c++) {
+				const auto &o = gVfContexts[c];
+				if (!o.contextBacking || !o.pendingStampCount)
+					continue;
+				SYSLOG("nyellow", "V331: busy id=%u class=%u pending=%u first=%x", c, o.engineClass, o.pendingStampCount,
+				       o.pendingStamps ? o.pendingStamps[o.pendingStampHead] : 0);
+				if (c == message[2])
+					continue;
+				for (uint32_t t = 0; t < 2; t++)
+					if (top[t] == ~0U || o.pendingStampCount > gVfContexts[top[t]].pendingStampCount) {
+						if (t == 0)
+							top[1] = top[0];
+						top[t] = c;
+						break;
+					}
+			}
+			for (uint32_t t = 0; t < 2; t++)
+				if (top[t] != ~0U)
+					vfDumpResetContext(top[t], callback->vfSharedMappedBufferGetVirtualAddress);
+		}
 		// V404: CATs escalated to a host GuC rcs0 engine-reset failure (whole
 		// host hung, 2026-11-24): 25 CATs in 10 s, each burst followed by a GuC
 		// context reset and the context faulting again. V405: one faulting

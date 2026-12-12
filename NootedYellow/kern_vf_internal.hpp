@@ -236,7 +236,7 @@ struct VfGucContext {
 	// (general, surface, dynamic, instruction) and the last render target
 	// kind. They live in the hardware context, so later batches may rely on
 	// them (TGL VPHAL batches leave the instruction base unmodified).
-	uint64_t iclBases[4];
+	uint64_t iclBases[5]; // general, surface, dynamic, instruction, indirect object
 	// V405: a memory CAT banned this context: its later batches are dropped
 	// (ring stamps still complete), so a faulting kernel cannot replay.
 	bool catBanned;

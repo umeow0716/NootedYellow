@@ -230,6 +230,20 @@ private:
 	static void vfPpgtt64ShrinkRange(
 		void *that, const NYIGAddressRange &range);
 	mach_vm_address_t oVfPpgtt64ShrinkRange {};
+	// V414: per-level RW scratch tables instead of Apple's self-referencing
+	// read-only dummy table (expandLevel fill / shrinkLevel parent store).
+	static bool vfPpgttExpandPml4(void *that, void *entry, uint64_t fill, void *parent, uint64_t index);
+	mach_vm_address_t oVfPpgttExpandPml4 {};
+	static bool vfPpgttExpandPdp(void *that, void *entry, uint64_t fill, void *parent, uint64_t index);
+	mach_vm_address_t oVfPpgttExpandPdp {};
+	static bool vfPpgttExpandPd(void *that, void *entry, uint64_t fill, void *parent, uint64_t index);
+	mach_vm_address_t oVfPpgttExpandPd {};
+	static bool vfPpgttShrinkPt(void *that, void *entry, void *parent, uint64_t index);
+	mach_vm_address_t oVfPpgttShrinkPt {};
+	static bool vfPpgttShrinkPd(void *that, void *entry, void *parent, uint64_t index);
+	mach_vm_address_t oVfPpgttShrinkPd {};
+	static bool vfPpgttShrinkPdp(void *that, void *entry, void *parent, uint64_t index);
+	mach_vm_address_t oVfPpgttShrinkPdp {};
 	static bool vfCommitPageTablesForTask(
 		void *that, void *task, void *mapping);
 	mach_vm_address_t oVfCommitPageTablesForTask {};

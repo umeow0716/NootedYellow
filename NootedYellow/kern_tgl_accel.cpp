@@ -346,6 +346,8 @@ static bool nyApplyIclPatches(KernelPatcher &patcher, size_t index, mach_vm_addr
 		    schedulerInitReplace, 1),
 		NYP("__ZN16IntelAccelerator33registerWithFramebufferControllerEv", 0x230, framebufferWaitFind,
 		    framebufferWaitReplace, 1),
+		NYP("__ZN16IntelAccelerator33registerWithFramebufferControllerEv", 0x230, NYVfStandalonePatch::sharedMemFind,
+		    NYVfStandalonePatch::sharedMemReplace, 1),
 		NYP("__ZN16IntelAccelerator5startEP9IOService", 0xa9a, nativePublicationFind, nativePublicationReplace, 1),
 		NYP("__ZN15IGAccelResource38calculateIOSurfaceDeviceCacheVRAMBytesEPyS0_", 0xd4a, surfacePlaneDivisionFind,
 		    surfacePlaneDivisionReplace, 1),
@@ -1556,6 +1558,12 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			               patcher, fbRegistration,
 			               fbRegistrationEnd - fbRegistration), "nyellow",
 			           "Failed to remove VF physical-framebuffer wait");
+			LookupPatchPlus const vfSharedMem {
+				activeKext, NYVfStandalonePatch::sharedMemFind,
+				NYVfStandalonePatch::sharedMemReplace, 1,
+			};
+			if (!vfSharedMem.apply(patcher, fbRegistration, fbRegistrationEnd - fbRegistration))
+				SYSLOG("nyellow", "V413: standalone shared-memory size not patched");
 			static const uint8_t vfDoorbellTopologyFind[] = {
 				0x48, 0x8b, 0x47, 0x38,
 				0x48, 0x8b, 0x80, 0x40, 0x12, 0x00, 0x00,
@@ -1825,6 +1833,19 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			 vfPpgtt64UnmapRange, this->oVfPpgtt64UnmapRange},
 			{"__ZN31IGHardwarePerProcessPageTable6411shrinkRangeERK14IGAddressRange",
 			 vfPpgtt64ShrinkRange, this->oVfPpgtt64ShrinkRange},
+			// V414: see vfPpgttScratchFill.
+			{"__ZN31IGHardwarePerProcessPageTable6411expandLevelINS_10LevelEntryILm9E21GTTPageMapLevel4EntryEEvEEbRT_yyPT0_ym",
+			 vfPpgttExpandPml4, this->oVfPpgttExpandPml4},
+			{"__ZN31IGHardwarePerProcessPageTable6411expandLevelINS_10LevelEntryILm9E28GTTPageDirectoryPointerEntryEENS1_ILm9E21GTTPageMapLevel4EntryEEEEbRT_yyPT0_ym",
+			 vfPpgttExpandPdp, this->oVfPpgttExpandPdp},
+			{"__ZN31IGHardwarePerProcessPageTable6411expandLevelINS_10LevelEntryILm9E21GTTPageDirectoryEntryEENS1_ILm9E28GTTPageDirectoryPointerEntryEEEEbRT_yyPT0_ym",
+			 vfPpgttExpandPd, this->oVfPpgttExpandPd},
+			{"__ZN31IGHardwarePerProcessPageTable6411shrinkLevelINS_10LevelEntryILm9E17GTTPageTableEntryEENS1_ILm9E21GTTPageDirectoryEntryEEEEbRT_yPT0_ym",
+			 vfPpgttShrinkPt, this->oVfPpgttShrinkPt},
+			{"__ZN31IGHardwarePerProcessPageTable6411shrinkLevelINS_10LevelEntryILm9E21GTTPageDirectoryEntryEENS1_ILm9E28GTTPageDirectoryPointerEntryEEEEbRT_yPT0_ym",
+			 vfPpgttShrinkPd, this->oVfPpgttShrinkPd},
+			{"__ZN31IGHardwarePerProcessPageTable6411shrinkLevelINS_10LevelEntryILm9E28GTTPageDirectoryPointerEntryEENS1_ILm9E21GTTPageMapLevel4EntryEEEEbRT_yPT0_ym",
+			 vfPpgttShrinkPdp, this->oVfPpgttShrinkPdp},
 			// Native commit fan-out preserves successful segment/address-space
 			// prefixes when a later table fails. Roll every table back while the
 			// task, mapping and native caller's ownership scope are still intact.

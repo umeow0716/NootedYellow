@@ -330,7 +330,7 @@ namespace {
 		uint32_t len;
 		bool renderEngine;
 		bool dumpState = false;
-		uint64_t dynamicBase = 0, instructionBase = 0, surfaceBase = 0, generalBase = 0;
+		uint64_t dynamicBase = 0, instructionBase = 0, surfaceBase = 0, generalBase = 0, indirectBase = 0;
 		uint32_t iddStart = 0, kernels = 0, shaders = 0, blits = 0, noops = 0;
 		struct Edit {
 			uint32_t at, count, value[2];
@@ -828,6 +828,8 @@ namespace {
 						dynamicBase = (batch[k + 6] & ~0xFFFULL) | (static_cast<uint64_t>(batch[k + 7] & 0xFFFF) << 32);
 					if (batch[k + 10] & 1)
 						instructionBase = (batch[k + 10] & ~0xFFFULL) | (static_cast<uint64_t>(batch[k + 11] & 0xFFFF) << 32);
+					if (batch[k + 8] & 1)
+						indirectBase = (batch[k + 8] & ~0xFFFULL) | (static_cast<uint64_t>(batch[k + 9] & 0xFFFF) << 32);
 				} else if ((dw & 0xFFFFFF00) == 0x11000000) {
 					// MI_LOAD_REGISTER_IMM: Gen11 tuning registers (GT_MODE,
 					// L3CNTLREG, ...); the prologue programs the Gen12 ones.
@@ -1118,6 +1120,7 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		p.surfaceBase = ctx->iclBases[1];
 		p.dynamicBase = ctx->iclBases[2];
 		p.instructionBase = ctx->iclBases[3];
+		p.indirectBase = ctx->iclBases[4];
 	}
 	const bool raw = p.dumpState && gIclRawDump > 0 && OSDecrementAtomic(&gIclRawDump) > 0;
 	auto rawDump = [&](const char *tag, const uint32_t *words) {
@@ -1153,6 +1156,7 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		ctx->iclBases[1] = p.surfaceBase;
 		ctx->iclBases[2] = p.dynamicBase;
 		ctx->iclBases[3] = p.instructionBase;
+		ctx->iclBases[4] = p.indirectBase;
 	}
 	static uint32_t runs = 0;
 	if (runs++ < 32)

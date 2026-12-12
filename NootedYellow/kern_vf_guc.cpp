@@ -1509,7 +1509,7 @@ void vfMergeRedirectedStamps(bool dump) {
 	IOSimpleLockUnlockEnableInterrupt(gVfContextLock, saved);
 	// V345: who holds each shared slot back when an event times out.
 	static uint32_t dumps = 0;
-	if (dump && (++dumps <= 6 || (dumps % 8 == 0 && dumps < 512)))
+	if (dump && (++dumps <= 6 || (dumps % 8 == 0 && dumps < 512) || gVfCatContext != ~0U))
 		for (uint32_t i = 0; i < live; i++)
 			if (c[i].shared && (c[i].busy || c[i].before != *c[i].shared || (c[i].head & 0x1FFFFCU) != (c[i].tail & 0x1FFFFCU)))
 				SYSLOG("nyellow", "V345: #%u id=%u slot=%llx done=%x limit=%x covered=%x busy=%d shared %x->%x head=%x tail=%x state=%u",
@@ -1740,7 +1740,7 @@ void vfSkipResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 	if (!getter || !gVfContextLock || !gVfContexts || id >= gVfContextCapacity)
 		return;
 	uint32_t head = 0, tail = 0, stamp = 0;
-	bool done = false;
+	bool done = false, scrubbed = false;
 	const IOInterruptState saved = IOSimpleLockLockDisableInterrupt(gVfContextLock);
 	auto &entry = gVfContexts[id];
 	auto *image = entry.contextBacking ? getter(entry.contextBacking) : nullptr;
@@ -1752,6 +1752,28 @@ void vfSkipResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 		auto *ringHead = reinterpret_cast<volatile uint32_t *>(image + 0x1014);
 		head = *ringHead, tail = *reinterpret_cast<volatile uint32_t *>(image + 0x101C);
 		*ringHead = (head & ~0x1FFFFCU) | (tail & 0x1FFFFCU);
+		// GuC does not save a reset context: its image still holds the engine
+		// state of its last save, e.g. a GPGPU walker preempted at a thread
+		// group boundary. Restoring that resumed the dead walker and the context
+		// hung again on every later submission (Geekbench OpenCL). Scrub it as
+		// i915's guc_reset_state does for a guilty context: inhibit the engine
+		// state restore on the next load (every ICL submission runs the RCS
+		// prologue and its batch sets the pipeline state again) and drop the
+		// batch buffer position.
+		// Ring context: NOOP, then one MI_LOAD_REGISTER_IMM of (offset, value) pairs.
+		auto *regs = reinterpret_cast<volatile uint32_t *>(image + 0x1000);
+		const uint32_t lri = regs[1];
+		const uint32_t end = (lri >> 23) == 0x22 ? 2 + (lri & 0xFF) + 1 : 2;
+		for (uint32_t i = 2; i + 1 < end && i + 1 < 0x40; i += 2) {
+			const uint32_t r = regs[i] & 0xFFF;
+			if (r == 0x244)
+				regs[i + 1] = (regs[i + 1] & ~1U) | 0x00010001U; // ENGINE_CTX_RESTORE_INHIBIT
+			else if (r == 0x168 || r == 0x140 || r == 0x110 || r == 0x11C || r == 0x114 || r == 0x118)
+				regs[i + 1] = 0; // BB/SBB address, BB/SBB state
+		}
+		scrubbed = end > 2;
+		for (uint32_t i = 0; i < 0x40; i += 16)
+			__asm__ volatile("clflush (%0)" :: "r"(regs + i) : "memory");
 		auto *target = entry.stampRedirected ? reinterpret_cast<volatile uint32_t *>(image + kVfPrivateStampOffset) :
 			reinterpret_cast<volatile uint32_t *>(stamps + entry.stampIndex * 64U);
 		stamp = entry.submissionCoverage.covered ? entry.submissionCoverage.coveredStamp : *target;
@@ -1775,8 +1797,8 @@ void vfSkipResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 	if (done)
 		vfMergeRedirectedStamps();
 	const uint32_t shared = stamps ? *reinterpret_cast<volatile uint32_t *>(stamps + entry.stampIndex * 64U) : 0;
-	SYSLOG("nyellow", "V330: reset id=%u skipped head 0x%x -> tail 0x%x, stamp %x complete=%d redirected=%d shared %x",
-	       id, head, tail, stamp, done, redirected, shared);
+	SYSLOG("nyellow", "V330: reset id=%u skipped head 0x%x -> tail 0x%x, stamp %x complete=%d redirected=%d shared %x scrubbed=%d",
+	       id, head, tail, stamp, done, redirected, shared, scrubbed);
 }
 
 uint64_t vfConsumeMemoryInterrupts()

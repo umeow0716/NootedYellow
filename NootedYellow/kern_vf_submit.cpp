@@ -131,9 +131,14 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 	// V310: GPGPU/media granularity likewise defaults to mid-thread, which needs a
 	// system routine (STATE_SIP) the VF never has: a media walker preempted
 	// mid-thread (Apple's FrameStatistics kernel) never resumes. Command level.
+	// V412: GuC gives the VF a 20 ms quantum and a 50 ms preemption timeout. A
+	// command-level walker cannot yield inside that window, and i915 programs
+	// thread-group level on Gen12 (WaDisableGPGPUMidThreadPreemption:gen12,
+	// no SIP needed): the walker is preempted between thread groups after the
+	// dispatched ones drain.
 	b[n++] = 0x11000001;
 	b[n++] = 0x2580;
-	b[n++] = 0x00070004;
+	b[n++] = 0x00070002;
 	// CS_DEBUG_MODE2 bit 4 (CONSTANT_BUFFER address offset disable): Mesa sets
 	// it in every context. A VF context whose first run does not restore its
 	// image keeps the host's value, and then reads the UMD's push constant
@@ -293,6 +298,40 @@ static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, u
 		w(0) = 0x18800001; // MI_BATCH_BUFFER_START, GGTT
 		for (uint32_t k = 0; k < 3; k++)
 			__asm__ volatile("clflush (%0)" :: "r"(&w(k)) : "memory");
+		// V411: Apple's ring follows the batch with MI_NOOP, the CS-stall flush
+		// and stamp PIPE_CONTROLs (7a000004 00104[45]98, redirected later),
+		// 0x03800000 and a final MI_NOOP. i915 rings disable arbitration from
+		// the batch return until the breadcrumb flush, so GuC cannot switch
+		// contexts while the batch's last walkers still write; do the same here
+		// (the GuC CATs were blamed on contexts that were only waiting, with the
+		// producer stopped right at its batch return). MI_ARB_ON_OFF must be
+		// paired in one dispatch (a ring that runs dry with arbitration off
+		// hangs), so both NOOPs or neither.
+		const auto inRange = [&](uint32_t at, uint32_t count) { return ((end - at) & (words - 1)) >= count; };
+		for (uint32_t j = (i + 3) & (words - 1), g = 0; j != end && g < 64; j = (j + 1) & (words - 1), g++) {
+			auto r = [&](uint32_t k) -> volatile uint32_t & { return ring[(j + k) & (words - 1)]; };
+			if (r(0) != 0x18800101)
+				continue;
+			if (!inRange(j, 4) || r(3) != 0)
+				break;
+			for (uint32_t k = (j + 4) & (words - 1), h = 0; k != end && h < 128; k = (k + 1) & (words - 1), h++) {
+				auto t = [&](uint32_t m) -> volatile uint32_t & { return ring[(k + m) & (words - 1)]; };
+				if ((t(0) & ~0x200U) != 0x7A000004 || (t(1) & ~0x01000100U) != 0x00104498 || !inRange(k, 8) ||
+				    t(6) != 0x03800000 || t(7) != 0)
+					continue;
+				t(7) = 0x04000001; // MI_ARB_ON_OFF: enable
+				r(3) = 0x04000000; // MI_ARB_ON_OFF: disable
+				__asm__ volatile("clflush (%0)" :: "r"(&t(7)) : "memory");
+				__asm__ volatile("clflush (%0)" :: "r"(&r(3)) : "memory");
+				static bool logged = false;
+				if (!logged) {
+					logged = true;
+					SYSLOG("nyellow", "V411: arbitration off from batch return to stamp");
+				}
+				break;
+			}
+			break;
+		}
 		__asm__ volatile("mfence" ::: "memory");
 		return;
 	}

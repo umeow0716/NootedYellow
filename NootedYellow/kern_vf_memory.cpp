@@ -262,6 +262,8 @@ bool TglAccel::vfSurfaceEventVectorGrow(void *vector, size_t requested)
 		reinterpret_cast<Grow>(callback->oVfSurfaceEventVectorGrow));
 }
 
+static bool vfScratchReady();
+
 bool TglAccel::IGMemoryManagerInitSegments(void *that)
 {
 	if (gVfIdentity != VfIdentity::Virtual || !that || !vfBootstrapDirectGgtt())
@@ -297,6 +299,7 @@ bool TglAccel::IGMemoryManagerInitSegments(void *that)
 	getMember<uint64_t>(that, NY_OFF(IGMemoryManager, 0xD0)) = 0x40000000ULL;
 	getMember<uint64_t>(that, NY_OFF(IGMemoryManager, 0xD8)) = 0xFFFFFFFFC0000000ULL;
 
+	vfScratchReady();
 	SYSLOG("nyellow", "V217: patched IGMemoryManager GGTT ranges global=[0x%llx,+0x%llx] unified=[0x%llx,+0x%llx]",
 	       static_cast<unsigned long long>(plan.globalStart),
 	       static_cast<unsigned long long>(plan.globalLength),
@@ -924,7 +927,7 @@ void vfDumpPpgttRanges(const char *reason, uint64_t windowMs)
 		return;
 	const uint64_t now = mach_absolute_time();
 	const uint32_t next = static_cast<uint32_t>(gVfPpgttRangeNext);
-	SYSLOG("nyellow", "V382: %s; last PPGTT unmap ranges (kind 1=unmap32 2=unmap64 3=shrink64):", reason);
+	SYSLOG("nyellow", "V382: %s; last PPGTT unmap ranges (kind 1=unmap32 2=unmap64 3=shrink64 4=descriptor remap 5=sync kept private 6=sync replaced private):", reason);
 	for (uint32_t n = 0; n < arrsize(gVfPpgttRanges); n++) {
 		const auto &r = gVfPpgttRanges[(next + n) % arrsize(gVfPpgttRanges)];
 		if (!r.time)
@@ -1025,6 +1028,145 @@ void TglAccel::vfPpgtt64ShrinkRange(void *that,
 	IORecursiveLockUnlock(gVfPageTableUpdateLock);
 }
 
+// V414: Apple's PPGTT represents every missing table by one dummy table page
+// (IGMemoryManager+0xf8) whose 512 entries point to itself with
+// present|read-only, and uses it as PDP, PD and PT alike: a stray GPU access
+// to an unmapped region ends in that page, read-only. ICL drops such a write
+// (fault-and-continue, and Gen11/12 PPGTT read-only is broken per i915, which
+// never uses it there); a TGL VF under GuC turns it into a memory CAT, then a
+// failed rcs0 reset that takes the host GPU down. Do what i915 does instead:
+// one writable scratch chain per level, PDP -> PD -> PT -> data page, so a
+// stray access at any depth reaches the data page and nothing else.
+// Apple fills new PML4/PDP/PD tables with the dummy table (expandLevel's fill
+// argument, the PT level gets the data dummy and is left alone) and stores it
+// back into the parent when a child table empties (shrinkLevel). Apple keeps
+// table ownership in its descriptor arrays and never reads these entries back.
+// gVfScratch[0] = data page, [1] = PT, [2] = PD, [3] = PDP.
+static uint64_t gVfScratch[4];
+static IOBufferMemoryDescriptor *gVfScratchMem[4];
+static uint64_t gVfDummyTable;
+static IOLock *gVfScratchLock;
+static constexpr uint64_t kVfPteAddressMask = 0x7FFFFFF000ULL;
+
+static bool vfScratchReady()
+{
+	if (gVfScratch[3])
+		return true;
+	if (!gVfScratchLock) {
+		IOLock *lock = IOLockAlloc();
+		if (!lock || !OSCompareAndSwapPtr(nullptr, lock, &gVfScratchLock))
+			if (lock)
+				IOLockFree(lock);
+		if (!gVfScratchLock)
+			return false;
+	}
+	IOLockLock(gVfScratchLock);
+	for (uint32_t level = 0; !gVfScratch[3] && level < 4; level++) {
+		if (gVfScratch[level])
+			continue;
+		auto *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			kIODirectionInOut | kIOMemoryPhysicallyContiguous, PAGE_SIZE, kVfPteAddressMask);
+		if (!mem || mem->prepare() != kIOReturnSuccess) {
+			OSSafeReleaseNULL(mem);
+			break;
+		}
+		auto *page = static_cast<uint64_t *>(mem->getBytesNoCopy());
+		const uint64_t phys = mem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) & kVfPteAddressMask;
+		if (!page || !phys) {
+			mem->complete();
+			OSSafeReleaseNULL(mem);
+			break;
+		}
+		for (uint32_t i = 0; i < 512; i++)
+			page[i] = level ? (gVfScratch[level - 1] | 3) : 0;
+		for (uint32_t i = 0; i < 512; i += 8)
+			__asm__ volatile("clflush (%0)" :: "r"(&page[i]) : "memory");
+		__asm__ volatile("mfence" ::: "memory");
+		gVfScratchMem[level] = mem;
+		gVfScratch[level] = phys;
+	}
+	IOLockUnlock(gVfScratchLock);
+	static bool logged = false;
+	if (!logged) {
+		logged = true;
+		SYSLOG("nyellow", "V414: scratch chain %s: data %llx pt %llx pd %llx pdp %llx", gVfScratch[3] ? "ready" : "FAILED",
+		       gVfScratch[0], gVfScratch[1], gVfScratch[2], gVfScratch[3]);
+	}
+	return gVfScratch[3] != 0;
+}
+
+static uint64_t vfScratchFill(uint64_t fill, uint32_t level)
+{
+	if (!gVfDummyTable)
+		gVfDummyTable = fill & kVfPteAddressMask;
+	if ((fill & kVfPteAddressMask) != gVfDummyTable || !vfScratchReady())
+		return fill;
+	return gVfScratch[level];
+}
+
+static void vfScratchParent(void *parent, uint64_t index, uint32_t level)
+{
+	auto *descriptor = parent ? *static_cast<uint8_t **>(parent) : nullptr;
+	auto *table = descriptor ? *reinterpret_cast<volatile uint64_t **>(descriptor + 0x20) : nullptr;
+	if (!table || index >= 512 || !gVfDummyTable || !vfScratchReady() ||
+	    (table[index] & kVfPteAddressMask) != gVfDummyTable)
+		return;
+	table[index] = gVfScratch[level] | 3;
+	__asm__ volatile("clflush (%0); mfence" :: "r"(&table[index]) : "memory");
+}
+
+using VfExpandLevel = bool (*)(void *, void *, uint64_t, void *, uint64_t);
+using VfShrinkLevel = bool (*)(void *, void *, void *, uint64_t);
+
+bool TglAccel::vfPpgttExpandPml4(void *that, void *entry, uint64_t fill, void *parent, uint64_t index)
+{
+	return reinterpret_cast<VfExpandLevel>(callback->oVfPpgttExpandPml4)(that, entry, vfScratchFill(fill, 3), parent, index);
+}
+
+bool TglAccel::vfPpgttExpandPdp(void *that, void *entry, uint64_t fill, void *parent, uint64_t index)
+{
+	return reinterpret_cast<VfExpandLevel>(callback->oVfPpgttExpandPdp)(that, entry, vfScratchFill(fill, 2), parent, index);
+}
+
+bool TglAccel::vfPpgttExpandPd(void *that, void *entry, uint64_t fill, void *parent, uint64_t index)
+{
+	return reinterpret_cast<VfExpandLevel>(callback->oVfPpgttExpandPd)(that, entry, vfScratchFill(fill, 1), parent, index);
+}
+
+bool TglAccel::vfPpgttShrinkPt(void *that, void *entry, void *parent, uint64_t index)
+{
+	const bool done = reinterpret_cast<VfShrinkLevel>(callback->oVfPpgttShrinkPt)(that, entry, parent, index);
+	vfScratchParent(parent, index, 1);
+	return done;
+}
+
+bool TglAccel::vfPpgttShrinkPd(void *that, void *entry, void *parent, uint64_t index)
+{
+	const bool done = reinterpret_cast<VfShrinkLevel>(callback->oVfPpgttShrinkPd)(that, entry, parent, index);
+	vfScratchParent(parent, index, 2);
+	return done;
+}
+
+bool TglAccel::vfPpgttShrinkPdp(void *that, void *entry, void *parent, uint64_t index)
+{
+	const bool done = reinterpret_cast<VfShrinkLevel>(callback->oVfPpgttShrinkPdp)(that, entry, parent, index);
+	vfScratchParent(parent, index, 3);
+	return done;
+}
+
+// A map that needs a new page-table page replaces the parent's dummy entry.
+// The engines may still hold that dummy parent in their page-walk caches and
+// translate the new range through it: Geekbench OpenCL walkers faulted (GuC
+// CAT, host rcs0 reset failure) at the same offset of a freshly mapped 5 MB
+// output buffer, right past a 2 MB table boundary, while the CPU-side tables
+// already mapped it. Retire engine translations before such a map returns.
+static uint32_t gVfNewTablePages;
+static void vfRetireNewTablePages(uint32_t before)
+{
+	if (gVfNewTablePages != before)
+		vfRequireCompletedPpgttUpdate();
+}
+
 bool TglAccel::vfCommitPageTablesForTask(void *that, void *task, void *mapping)
 {
 	VfSlowSubmitLog slow("page-table commit");
@@ -1036,10 +1178,12 @@ bool TglAccel::vfCommitPageTablesForTask(void *that, void *task, void *mapping)
 		"VF page-table commit cannot enter the page-table transaction");
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 	vfDeferGgttMaps();
+	const uint32_t tablePages = gVfNewTablePages;
 	const bool committed = FunctionCast(
 		vfCommitPageTablesForTask,
 		callback->oVfCommitPageTablesForTask)(that, task, mapping);
 	vfFlushGgttMaps();
+	vfRetireNewTablePages(tablePages);
 	if (committed) {
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
 		return true;
@@ -1094,10 +1238,12 @@ bool TglAccel::vfUpdatePageTablesForTask(void *that, void *task, void *mapping)
 		"VF page-table update cannot enter the page-table transaction");
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 	vfDeferGgttMaps();
+	const uint32_t tablePages = gVfNewTablePages;
 	const bool updated = FunctionCast(
 		vfUpdatePageTablesForTask,
 		callback->oVfUpdatePageTablesForTask)(that, task, mapping);
 	vfFlushGgttMaps();
+	vfRetireNewTablePages(tablePages);
 	IORecursiveLockUnlock(gVfPageTableUpdateLock);
 	return updated;
 }
@@ -1325,6 +1471,19 @@ void TglAccel::vfSynchronizeEachEntry(void *that, const void *source,
 		destinationVtable[0x128 / sizeof(mach_vm_address_t)]) : nullptr;
 	synchronized = readEntry && mapEntry && (!remap || remapEntry);
 	const bool sourceIsGlobal = source == gVfGlobalPageTable;
+	// The global table's unmapped pages hold its dummy page. A task's private
+	// allocation can sit at the same address (the 32-bit unified range is
+	// shared with the VF's GGTT): copying the dummy over it dropped that
+	// buffer's pages while the GPU used them (Geekbench OpenCL: 16 pages of a
+	// live 5 MB walker output pointing at the dummy page, data lost; GuC CATs).
+	// Global-sourced entries carry no cache attributes (pte & 0xFF8 == 0); a
+	// present destination entry with them is the task's own mapping and stays.
+	const uint64_t globalDummy = sourceIsGlobal ?
+		getMember<uint64_t>(gVfGlobalPageTable, NY_OFF(IGHardwareGlobalPageTable, 0x38)) & 0x7FFFFFF000ULL : 0;
+	auto readDestination = synchronized ? reinterpret_cast<ReadEntry>(
+		destinationVtable[0x140 / sizeof(mach_vm_address_t)]) : nullptr;
+	uint32_t keptPrivate = 0, replaced = 0;
+	uint64_t firstKept = 0, firstReplaced = 0;
 
 	const uint64_t end = range.start + range.length;
 	for (uint64_t address = range.start;
@@ -1340,6 +1499,17 @@ void TglAccel::vfSynchronizeEachEntry(void *that, const void *source,
 		}
 		if (!entry.map)
 			continue;
+		uint64_t oldPhysical = 0, oldFlags = 0;
+		if (readDestination && readDestination(that, address, oldPhysical, oldFlags) && oldPhysical &&
+		    oldPhysical != physical && (oldFlags & 0xFF8ULL)) {
+			if (globalDummy && physical == globalDummy) {
+				if (!keptPrivate++)
+					firstKept = address;
+				continue;
+			}
+			if (!replaced++)
+				firstReplaced = address;
+		}
 		const NYIGAddressRange pageRange {address, PAGE_SIZE};
 		// A one-page remap can fail only before its store when the destination
 		// hierarchy is absent. Build that missing hierarchy with mapRange rather
@@ -1351,6 +1521,10 @@ void TglAccel::vfSynchronizeEachEntry(void *that, const void *source,
 			synchronized = mapEntry(that, pageRange, physical, entry.flags);
 	}
 
+	if (keptPrivate)
+		vfRecordPpgttRange(5, that, firstKept, static_cast<uint64_t>(keptPrivate) * PAGE_SIZE);
+	if (replaced)
+		vfRecordPpgttRange(6, that, firstReplaced, static_cast<uint64_t>(replaced) * PAGE_SIZE);
 	using FlushGtt = void (*)(void *);
 	reinterpret_cast<FlushGtt>(
 		callback->vfFlushHardwareAfterGttUpdate)(accelerator);
@@ -1396,6 +1570,7 @@ bool TglAccel::vfPpgtt64RemapDescriptor(void *that,
 	PANIC_COND(!oldPresent, "nyellow",
 		"VF descriptor remap has no stable old shared descriptor");
 
+	vfRecordPpgttRange(4, that, range.start, range.length);
 	using DescriptorRef = void (*)(void *);
 	reinterpret_cast<DescriptorRef>(
 		callback->vfPageDescriptorRetain)(oldDescriptor);
@@ -1430,6 +1605,8 @@ void *TglAccel::vfPagePoolAllocatePage(void *that)
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 	auto *descriptor = FunctionCast(
 		vfPagePoolAllocatePage, callback->oVfPagePoolAllocatePage)(that);
+	if (descriptor)
+		gVfNewTablePages++;
 	IORecursiveLockUnlock(gVfPageTableUpdateLock);
 	return descriptor;
 }
