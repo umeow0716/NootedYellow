@@ -513,6 +513,101 @@ JumpGroup jumpGroup(const std::vector<std::string> &lines, size_t i, unsigned n)
 	return {};
 }
 
+// Gen12LP runs EU thread pairs fused. Gen11 code (no fusion) closes uniform
+// loops inside SIMT if-blocks with a backward NoMask "(W&f) jmpi"; IGC never
+// emits that for fused parts and uses SIMT "while" instead. A pair whose
+// threads disagree on such a jmpi (one of them with all channels disabled in
+// the block) never finishes: Geekbench 7's depthwise_convolution_2d hung the
+// walker every inference. Turn those back edges into "(f) while" over the
+// enclosing if's width, when the (W) cmp right before writes the flag for
+// every channel of that width (so each channel sees the uniform decision).
+bool gNyFuseSafeLoops = false;
+
+static std::string fuseSafeLoops(const std::string &text) {
+	std::vector<std::string> l;
+	for (size_t at = 0, nl; at < text.size(); at = nl + 1) {
+		nl = text.find('\n', at);
+		if (nl == std::string::npos)
+			nl = text.size();
+		l.push_back(text.substr(at, nl - at));
+	}
+	static const std::regex label(R"(^\s*(L\d+):\s*$)");
+	static const std::regex ifLine(R"(^\s*(\([^)]*\)\s*)?if\s+\((\d+)\|M0\).*)");
+	static const std::regex endifLine(R"(^\s*endif\s.*)");
+	static const std::regex backJmpi(R"(^\s*\(W&(~?f\d\.\d)\)\s+jmpi\s+(L\d+)\s*(\{[^}]*\})?\s*$)");
+	// Both sources scalar (<0;1,0> region or immediate): every channel gets
+	// channel 0's decision, the one the NoMask jmpi took.
+	static const std::regex cmpFlag(
+		R"(^\s*\(W\)\s+cmp\s+\((\d+)\|M(\d+)\)\s+\(\w+\)(f\d\.\d)\s+null\S*\s+(\S+)\s+(\S+)\s*(\{[^}]*\})?\s*$)");
+	// A conditional modifier "(lt)f0.0" or a flag destination.
+	static const std::regex flagWrite(R"((\)\s*\([a-z]+\)f\d\.\d|\)\s+f\d\.\d<|^\s*(\([^)]*\)\s*)?\w+(\.\w+)?\s+\(\d+\|M\d+\)\s+f\d\.\d))");
+	static const std::regex controlFlow(R"(\b(jmpi|if|else|endif|while|brc|brd|call|calla|ret|goto|join|halt)\b)");
+	auto scalar = [](const std::string &src) {
+		return src.find("<0;1,0>") != std::string::npos || std::regex_match(src, std::regex(R"(^-?(0x[0-9A-Fa-f]+|\d+(\.\d+)?)(:\w+)?$)"));
+	};
+	std::map<std::string, size_t> labels;
+	for (size_t i = 0; i < l.size(); i++) {
+		std::smatch m;
+		if (std::regex_match(l[i], m, label))
+			labels[m[1]] = i;
+	}
+	std::vector<unsigned> widths;
+	std::smatch m;
+	for (size_t i = 0; i < l.size(); i++) {
+		if (std::regex_match(l[i], m, ifLine)) {
+			widths.push_back(std::stoul(m[2]));
+			continue;
+		}
+		if (std::regex_match(l[i], endifLine)) {
+			if (!widths.empty())
+				widths.pop_back();
+			continue;
+		}
+		if (widths.empty() || !std::regex_match(l[i], m, backJmpi))
+			continue;
+		const std::string pred = m[1], target = m[2];
+		const auto t = labels.find(target);
+		if (t == labels.end() || t->second >= i)
+			continue;
+		const unsigned width = widths.back();
+		const std::string flag = pred[0] == '~' ? pred.substr(1) : pred;
+		// Channels [0, width) of the flag written by the last (W) cmps of the
+		// loop body (straight-line back to the loop label); any other write of
+		// the flag, label or control flow in between ends the search.
+		uint64_t covered = 0;
+		for (size_t k = i; k-- > t->second + 1;) {
+			std::smatch c;
+			if (std::regex_match(l[k], c, cmpFlag) && c[3] == flag) {
+				if (!scalar(c[4]) || !scalar(c[5]))
+					break;
+				const unsigned n = std::stoul(c[1]), q = std::stoul(c[2]);
+				for (unsigned b = q; b < q + n && b < 64; b++)
+					covered |= 1ULL << b;
+				continue;
+			}
+			if (std::regex_search(l[k], flagWrite) && l[k].find(flag) != std::string::npos)
+				break;
+			if (std::regex_match(l[k], label) || std::regex_search(l[k], controlFlow))
+				break;
+		}
+		const uint64_t need = width >= 64 ? ~0ULL : (1ULL << width) - 1;
+		if ((covered & need) != need) {
+			static const bool debug = getenv("NY_FUSE_DEBUG") != nullptr;
+			if (debug)
+				fprintf(stderr, "fuse: kept %s (if width %u, covered %llx)\n", l[i].c_str(), width,
+				        static_cast<unsigned long long>(covered));
+			continue;
+		}
+		l[i] = "(" + pred + ")  while (" + std::to_string(width) + "|M0)                        " + target;
+	}
+	std::string out;
+	for (auto &s : l)
+		out += s + "\n";
+	if (!text.empty() && text.back() != '\n')
+		out.pop_back();
+	return out;
+}
+
 std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore, int keepInstructions) {
 	std::vector<std::string> lines;
 	std::stringstream ss(gen11);
@@ -578,6 +673,8 @@ std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::
 		ctx.line(static_cast<int>(i));
 		out += convert(lines[i], ctx) + "\n";
 	}
+	if (gNyFuseSafeLoops)
+		out = fuseSafeLoops(out);
 	// Kernels that call functions get the :ud marker variant (kNgCallMarker):
 	// the kernel driver then dispatches them unfused (see the header).
 	if (calls)

@@ -26,6 +26,9 @@ constexpr uint8_t kNgMarker[8] = {0x61, 0x00, 0x7f, 0x64, 0x00, 0x7f, 0x10, 0x00
 // call takes one thread's target for both threads of a pair; Gen11 code has
 // no fused-call workaround, so the kernel driver dispatches these unfused.
 constexpr uint8_t kNgCallMarker[8] = {0x61, 0x00, 0x03, 0x80, 0x20, 0x02, 0x05, 0x7f}; // first 8 bytes (not compacted)
+// OpenCL kernels only: rewrite uniform NoMask loop back edges inside SIMT
+// blocks as while (fused EU pairs), see fuseSafeLoops.
+extern bool gNyFuseSafeLoops;
 inline bool nyIsMarker(const void *p) {
 	const uint8_t *b = static_cast<const uint8_t *>(p);
 	for (int i = 0; i < 8; i++)

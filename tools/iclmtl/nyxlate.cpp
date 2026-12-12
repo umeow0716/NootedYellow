@@ -6,6 +6,7 @@
 #include <iterator>
 
 int main(int argc, char **argv) {
+	gNyFuseSafeLoops = getenv("NY_FUSE") != nullptr;
 	if (argc < 3) {
 		fprintf(stderr, "usage: nyxlate in.krn out.krn [out.asm]\n");
 		return 2;

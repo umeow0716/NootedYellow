@@ -280,7 +280,12 @@ uint64_t clDecode(uint8_t *info, void *shared, void **out, void *scope) {
 			}
 			if (!listOk)
 				os_log_error(gLog, "nygl: CL kernel %{public}.40s: bad patch list; left untranslated", name);
-			else if (!nyTranslateGen11(data, heap, g12, err, nullptr, false, &offs))
+			else if (![&] {
+				         gNyFuseSafeLoops = true; // under gLock
+				         const bool ok = nyTranslateGen11(data, heap, g12, err, nullptr, false, &offs);
+				         gNyFuseSafeLoops = false;
+				         return ok;
+			         }())
 				os_log_error(gLog, "nygl: CL kernel %{public}.40s: translation failed: %{public}s", name, err.c_str());
 			else {
 				const uint32_t newHeap = std::max<uint32_t>(heap, (static_cast<uint32_t>(g12.size()) + 63) & ~63U);
@@ -290,6 +295,18 @@ uint64_t clDecode(uint8_t *info, void *shared, void **out, void *scope) {
 				for (size_t m = 0; m < offs.size(); m++)
 					memcpy(use->data() + newHeap - heap + where[m], &offs[m], 4);
 				os_log(gLog, "nygl: CL kernel %{public}.40s: gen11 %u -> gen12 %zu bytes", name, heap, g12.size());
+				// Translation dumps for offline work: /var/tmp/nymtl/dump/<kernel>-<key>.g11/.g12
+				if (access("/var/tmp/nymtl/dump", W_OK) == 0) {
+					char path[512];
+					for (int g = 0; g < 2; g++) {
+						snprintf(path, sizeof(path), "/var/tmp/nymtl/dump/cl-%.80s-%016llx.g1%d.krn", name,
+						         static_cast<unsigned long long>(key), g ? 2 : 1);
+						if (FILE *f = fopen(path, "wb")) {
+							fwrite(g ? g12.data() : data, 1, g ? g12.size() : heap, f);
+							fclose(f);
+						}
+					}
+				}
 			}
 			gClKernels[key] = use;
 		}
