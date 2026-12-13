@@ -342,9 +342,21 @@ namespace {
 		// dword of the closest preceding MI_NOOP: the 3D state commands in
 		// between move back one dword (applied after all other edits).
 		uint32_t lastNoop = ~0U;
+		// Gen12 DEPTH + STENCIL without room in place (Firefox GL batches that
+		// start with DEPTH, 2 NOOPs, STENCIL, then state up to NOOP NOOP
+		// BB_END): the state commands up to the next MI_NOOP run move down,
+		// like the TE shift. out[] replaces [at, from); [from, gap) follows.
+		struct {
+			uint32_t at, from, gap, count, out[32];
+		} dsShift {};
+		uint32_t reserved = 0; // NOOPs before this index belong to dsShift
 		uint32_t crumbSerial = 0, crumbs = 0; // V407
 		uint32_t vfeAt = ~0U; // the last MEDIA_VFE_STATE
 		bool unfused = false;
+		// Binding table pool on (Apple's GL driver): binding table pointers are
+		// relative to the pool, not Surface State Base, so fixPitch cannot read
+		// them; GL's texture pitch is fixed at the source by the front bundle.
+		bool btPool = false;
 		// PPGTT translations reused within this batch's gate run (the mappings
 		// of a submission in flight do not change) instead of a four-level walk
 		// per access; apply() writes through them in one pass.
@@ -488,6 +500,14 @@ namespace {
 			// issue stray PF-RID writes to IOVA 0, the host's DMAR faults.)
 			if (dw1 & ((1U << 12) | (1U << 5) | 1U))
 				dw1 |= 1U << 28;
+			// Wa_14010840176 (TGL/ADL/RPL): Constant Cache Invalidate (bit 3)
+			// must become HDC Pipeline Flush plus State Cache Invalidate. GL's
+			// texture-rebind barrier after a draw (glBlitFramebuffer from a new
+			// source following a draw) otherwise hangs the 3D pipeline.
+			if (dw1 & (1U << 3)) {
+				dw1 = (dw1 & ~(1U << 3)) | (1U << 2);
+				dw0 |= 1U << 9;
+			}
 		}
 		struct Block {
 			uint32_t at, count, value[32];
@@ -499,6 +519,24 @@ namespace {
 			blocks[blockCount] = {at, count, {}};
 			memcpy(blocks[blockCount++].value, value, count * 4);
 			return true;
+		}
+		// The first run of `extra` MI_NOOPs after `from` with only 3D state
+		// commands before it (no draws, MI commands or state with its own shift).
+		uint32_t stencilGap(uint32_t from, uint32_t extra) const {
+			for (uint32_t q = from, z = 0; q < len && q - from < 128;) {
+				const uint32_t c = batch[q], o = c >> 16, n = iclCommandLength(c);
+				if (!c) {
+					if (++z == extra)
+						return q + 1 - extra;
+					q++;
+					continue;
+				}
+				z = 0;
+				if (((c >> 24) != 0x78 && (c >> 24) != 0x79) || !n || q + n > len || (o >= 0x7804 && o <= 0x7807) || o == 0x781C)
+					return ~0U;
+				q += n;
+			}
+			return ~0U;
 		}
 		// A contiguous run of CLEAR_PARAMS / DEPTH_BUFFER / STENCIL_BUFFER /
 		// HIER_DEPTH_BUFFER (each at most once) is re-emitted as Gen12 DEPTH (8)
@@ -579,7 +617,12 @@ namespace {
 			// the full rewrite drops HIER when short of room, which hung WS.
 			const bool nullOnly = d && (d[1] >> 29) == 7 && !((d[1] >> 27) & 1) && (!st || !(st[1] >> 31));
 			const bool nullAddr = d && !d[2] && !d[3] && !((d[1] >> 27) & 1) && (!st || !(st[1] >> 31));
-			if (!d || !st || room < 16 || nullOnly || nullAddr) {
+			// Gen12 output: [PIPE_CONTROL] DEPTH STENCIL [CLEAR_PARAMS].
+			const uint32_t want = (pc != ~0U ? 6 : 0) + 16 + (at[0] >= 0 ? 3 : 0);
+			uint32_t gap = ~0U;
+			if (d && st && (st[1] >> 31) && room < 16 && !nullOnly && !nullAddr && !dsShift.count && want > end - start)
+				gap = stencilGap(end, want - (end - start));
+			if (gap == ~0U && (!d || !st || room < 16 || nullOnly || nullAddr)) {
 				// Not enough room for Gen12 STENCIL: only the old null forms.
 				if (st && (st[1] >> 31)) {
 					static uint32_t dumps = 0;
@@ -617,7 +660,7 @@ namespace {
 			}
 			uint32_t out[32] {};
 			uint32_t n = 0;
-			if (end - start > 32)
+			if (gap == ~0U && end - start > 32)
 				return refuse("depth/stencil region too long", k), 0;
 			if (pc != ~0U) {
 				for (uint32_t q = 0; q < 6; q++)
@@ -659,7 +702,7 @@ namespace {
 			out[n++] = stencil ? ((st[1] >> 22) & 0x7F) | (minArray << 8) | (depth << 20) : 0;
 			out[n++] = 0;
 			out[n++] = stencil ? (st[4] & 0x7FFF) | (lod << 16) | (d[7] & (0x7FFU << 21)) : 0;
-			const uint32_t total = end - start;
+			const uint32_t total = gap != ~0U ? want : end - start;
 			if (total - n >= 5) {
 				out[n++] = 0x78070003;
 				n += 4;
@@ -677,6 +720,16 @@ namespace {
 					SYSLOG("nyellow", "ICLDS: %s ctx=%u +%x D %08x %08x %08x %08x %08x %08x %08x S %08x %08x %08x %08x", self, id, at[2] * 4,
 					       d[1], d[2], d[3], d[4], d[5], d[6], d[7], st[1], st[2], st[3], st[4]);
 				}
+			}
+			if (gap != ~0U) {
+				dsShift.at = start, dsShift.from = end, dsShift.gap = gap, dsShift.count = total;
+				memcpy(dsShift.out, out, total * 4);
+				reserved = gap + (total - (end - start));
+				static uint32_t logs = 0;
+				if (logs++ < 4)
+					SYSLOG("nyellow", "ICLDS: ctx=%u +%x stencil group shifts %u dwords of state by %u", id, start * 4, gap - end,
+					       total - (end - start));
+				return end - k;
 			}
 			// The rest stays zero (MI_NOOP). Edits inside [start, end) are
 			// superseded: apply() writes blocks last.
@@ -752,9 +805,9 @@ namespace {
 				const uint32_t dw = batch[k], cl = iclCommandLength(dw), op = dw >> 16;
 				if (!cl || k + cl > len)
 					return refuse("unparsable command", k);
-				if (!dw)
+				if (!dw && k >= reserved)
 					lastNoop = k;
-				else if ((dw >> 24) != 0x78 && (dw >> 24) != 0x79)
+				else if (dw && (dw >> 24) != 0x78 && (dw >> 24) != 0x79)
 					lastNoop = ~0U;
 				if (!renderEngine && (dw >> 29) != 0) {
 					// Copy engine: MI commands plus XY_FAST_COPY_BLT and XY_SRC_COPY_BLT,
@@ -833,8 +886,10 @@ namespace {
 					if (nv != v && !rewrite(k + 1, nv))
 						return false;
 				}
-				if (dw == 0x79190002 && renderEngine && k + 1 < len && (batch[k + 1] & (1U << 11)))
+				if (dw == 0x79190002 && renderEngine && k + 1 < len && (batch[k + 1] & (1U << 11))) {
 					vfIclMarkGlContext(id); // binding table pool enabled: context keeps 3D state
+					btPool = true;
+				}
 				// STATE_BASE_ADDRESS: Metal emits 22 dwords, OpenCL the 16-dword
 				// form; the bases the gate needs (dw1-11) have the same layout.
 				if (op == 0x6101 && cl >= 12) {
@@ -877,7 +932,8 @@ namespace {
 						       k * 4, op, static_cast<unsigned long long>(va), st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7],
 						       st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]);
 				} else if (op >= 0x7826 && op <= 0x782A && surfaceBase) {
-					fixPitch(batch[k + 1] & 0xFFE0, op);
+					if (!btPool)
+						fixPitch(batch[k + 1] & 0xFFE0, op);
 					uint32_t bt[8] {};
 					if (dumpState && op == 0x782A && vfPpgttRead(root, surfaceBase + (batch[k + 1] & 0xFFE0), bt, 8))
 						for (uint32_t e = 0; e < 8; e++) {
@@ -956,7 +1012,7 @@ namespace {
 								}
 							}
 					}
-					if (surfaceBase)
+					if (surfaceBase && !btPool)
 						fixPitch(idd[4] & 0xFFE0, 0x7105);
 					// Shared local memory of at least 8 bytes per lane: the mesh
 					// emulation's second prefix-sum pass has all 512 lanes write an
@@ -1061,7 +1117,7 @@ namespace {
 				prev[0] = k;
 				if (dw)
 					noopRun = 0, lastCmd = k;
-				else
+				else if (k >= reserved)
 					noopRun++;
 				k += cl;
 			}
@@ -1103,6 +1159,16 @@ namespace {
 			for (uint32_t i = 0; i < blockCount; i++)
 				if (!vfPpgttWrite(root, bb + blocks[i].at * 4ULL, blocks[i].value, blocks[i].count))
 					return false;
+			if (dsShift.count) {
+				// [group][state...][NOOP x extra] -> [Gen12 group][state...], the
+				// state read back with its edits applied.
+				const uint32_t n = dsShift.gap - dsShift.from;
+				uint32_t region[32 + 128];
+				memcpy(region, dsShift.out, dsShift.count * 4);
+				if (!vfPpgttRead(root, bb + dsShift.from * 4ULL, region + dsShift.count, n) ||
+				    !vfPpgttWrite(root, bb + dsShift.at * 4ULL, region, dsShift.count + n))
+					return false;
+			}
 			for (uint32_t i = 0; i < teShiftCount; i++) {
 				// [noop][cmds...][TE 4] -> [cmds...][TE 5], read back with edits applied.
 				const uint32_t from = teShift[i][0], te = teShift[i][1], n = te + 4 - (from + 1);
@@ -1147,6 +1213,7 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		p.dynamicBase = ctx->iclBases[2];
 		p.instructionBase = ctx->iclBases[3];
 		p.indirectBase = ctx->iclBases[4];
+		p.btPool = ctx->iclGlLrca && ctx->iclGlLrca == ctx->lrcaPage;
 	}
 	const bool raw = p.dumpState && gIclRawDump > 0 && OSDecrementAtomic(&gIclRawDump) > 0;
 	auto rawDump = [&](const char *tag, const uint32_t *words) {
