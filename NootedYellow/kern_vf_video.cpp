@@ -472,6 +472,7 @@ namespace {
 			return refuse("URB layout does not fit 256 KiB", k);
 		}
 		uint32_t prev[2] = {~0U, ~0U}; // starts of the two previous commands
+		uint32_t noopRun = 0, lastCmd = ~0U; // MI_NOOPs right before the command; last non-NOOP command
 		// Gen12 PIPE_CONTROL: dataport writes reach L3 only with HDC Pipeline
 		// Flush (dw0 bit 9, reserved on Gen11); render target and depth writes
 		// pass the tile cache (Tile Cache Flush, dw1 bit 28). Mesa sets both.
@@ -508,6 +509,13 @@ namespace {
 			int at[4] = {-1, -1, -1, -1}; // CLEAR, DEPTH, STENCIL, HIER
 			uint32_t run = 0;
 			for (uint32_t q = k; q < len;) {
+				// Gecko's batches separate DEPTH and STENCIL with MI_NOOPs:
+				// they belong to the group (and are room for the rewrite).
+				uint32_t z = q;
+				while (z < len && !batch[z])
+					z++;
+				if (z > q && z < len && (batch[z] >> 16) >= 0x7804 && (batch[z] >> 16) <= 0x7807)
+					q = z;
 				const uint32_t o = batch[q] >> 16, n = iclCommandLength(batch[q]);
 				if (o < 0x7804 || o > 0x7807 || !n || q + n > len || at[o - 0x7804] >= 0)
 					break;
@@ -524,7 +532,16 @@ namespace {
 			// anyway; a PIPE_CONTROL right before the group is moved ahead of it.
 			uint32_t start = k, pc = ~0U;
 			auto isLri = [&](uint32_t q) { return (batch[q] & 0xFFFFFF00) == 0x11000000; };
-			if (prev[0] != ~0U && batch[prev[0]] == 0x7a000004) {
+			if (noopRun) {
+				// MI_NOOPs before the group, and a PIPE_CONTROL or LRI before them.
+				// Expansion needs three extra dwords. Leave a longer padding
+				// prefix alone so it cannot overflow the bounded rewrite block.
+				start = k - (noopRun < 3 ? noopRun : 3);
+				if (lastCmd != ~0U && batch[lastCmd] == 0x7a000004 && lastCmd + 6 == start)
+					start = pc = lastCmd;
+				else if (lastCmd != ~0U && isLri(lastCmd) && lastCmd + iclCommandLength(batch[lastCmd]) == start)
+					start = lastCmd;
+			} else if (prev[0] != ~0U && batch[prev[0]] == 0x7a000004) {
 				pc = prev[0];
 				start = pc;
 				if (prev[1] != ~0U && isLri(prev[1]) && prev[1] + iclCommandLength(batch[prev[1]]) == pc)
@@ -533,7 +550,8 @@ namespace {
 				start = prev[0];
 			}
 			uint32_t end = k + run;
-			while (end < len && (batch[end] == 0x791e0000 || isLri(end)) && end + iclCommandLength(batch[end]) <= len)
+			while (end < len && (!batch[end] || batch[end] == 0x791e0000 || isLri(end)) &&
+			       end + iclCommandLength(batch[end]) <= len && end + iclCommandLength(batch[end]) - start <= 32)
 				end += iclCommandLength(batch[end]);
 			const uint32_t *d = at[1] >= 0 ? &batch[at[1]] : nullptr, *st = at[2] >= 0 ? &batch[at[2]] : nullptr;
 			// A stencil buffer without writable backing (e.g. purged icon
@@ -1009,6 +1027,10 @@ namespace {
 					if (!run)
 						return false;
 					prev[1] = prev[0] = ~0U;
+					noopRun = 0, lastCmd = ~0U;
+					// A preceding NOOP may now hold depth/stencil state. TE must
+					// not borrow it again and shift the rewritten block.
+					lastNoop = ~0U;
 					k += run;
 					continue;
 				} else if (op == 0x781C) { // TE: Gen12 has 5 dwords
@@ -1037,6 +1059,10 @@ namespace {
 				}
 				prev[1] = prev[0];
 				prev[0] = k;
+				if (dw)
+					noopRun = 0, lastCmd = k;
+				else
+					noopRun++;
 				k += cl;
 			}
 			// State-only batches (device and context setup) passed the same
