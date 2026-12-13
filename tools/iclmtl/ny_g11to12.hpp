@@ -10,14 +10,16 @@
 // in-place translations). offsets: Gen11 instruction offsets (patch token skip
 // offsets, symbol and relocation offsets) rewritten in place to the
 // corresponding Gen12 offsets; an offset equal to inLen maps to the end.
+// pixelShader converts proven uniform forward selections to SIMT branches for
+// Gen12LP fused EU pairs. Offset-bearing compute kernels keep their existing path.
 // Functions placed after the last EOT are kept when an offset points at them.
 bool nyTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, std::string &err,
-                      std::string *gen12Text = nullptr, bool dropDbg0 = false, std::vector<uint32_t> *offsets = nullptr);
+                      std::string *gen12Text = nullptr, bool dropDbg0 = false, std::vector<uint32_t> *offsets = nullptr, bool pixelShader = false);
 // Text-level rewrite only (IGA Gen11 syntax in, Gen12 syntax out); markBefore:
 // instruction indices that get a no-op offset marker (0x4E47000n) in front.
 // Instructions below keepInstructions survive the trim after the last EOT.
 std::string nyTranslateText(const std::string &gen11, bool dropDbg0 = false, const std::vector<int> &markBefore = {},
-                            int keepInstructions = 0);
+                            int keepInstructions = 0, bool pixelShader = false);
 // The kernel driver runs a Gen12 kernel only if it starts with this compacted
 // instruction: (W) mov (8|M0) r127.0<1>:f r127.0<8;8,1>:f (a no-op).
 constexpr uint8_t kNgMarker[8] = {0x61, 0x00, 0x7f, 0x64, 0x00, 0x7f, 0x10, 0x00};

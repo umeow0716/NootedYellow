@@ -15,13 +15,14 @@ int main(int argc, char **argv) {
 	std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), {});
 	std::vector<uint8_t> out;
 	std::string err, text;
+	// NYX_PIXEL=1: apply fused-EU-safe pixel selections.
 	// NYX_OFFSETS=0xa28,0xb28: Gen11 offsets to map (printed as gen11 -> gen12).
 	std::vector<uint32_t> offsets, given;
 	if (const char *o = getenv("NYX_OFFSETS"))
 		for (char *end; *o; o = *end ? end + 1 : end)
 			offsets.push_back(static_cast<uint32_t>(strtoul(o, &end, 0)));
 	given = offsets;
-	if (!nyTranslateGen11(in.data(), in.size(), out, err, &text, getenv("NYX_DROPDBG0") != nullptr, offsets.empty() ? nullptr : &offsets)) {
+	if (!nyTranslateGen11(in.data(), in.size(), out, err, &text, getenv("NYX_DROPDBG0") != nullptr, offsets.empty() ? nullptr : &offsets, getenv("NYX_PIXEL") != nullptr)) {
 		fprintf(stderr, "%s: %s\n", argv[1], err.c_str());
 		if (argc > 3)
 			std::ofstream(argv[3]) << text;

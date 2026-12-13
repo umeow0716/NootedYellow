@@ -129,7 +129,7 @@ void translateOutput(uint8_t *output, const char *kind) {
 	} else {
 		g12 = new std::vector<uint8_t>;
 		std::string err;
-		if (!nyTranslateGen11(*bin, *size, *g12, err)) {
+		if (!nyTranslateGen11(*bin, *size, *g12, err, nullptr, false, nullptr, !strcmp(kind, "pixel"))) {
 			os_log_error(gLog, "nygl: %{public}s shader (%u bytes) translation failed: %{public}s", kind, *size, err.c_str());
 			char path[256];
 			snprintf(path, sizeof(path), "/var/tmp/nymtl/glfail-%s-%016llx.g11.krn", kind, static_cast<unsigned long long>(key));

@@ -608,7 +608,135 @@ static std::string fuseSafeLoops(const std::string &text) {
 	return out;
 }
 
-std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore, int keepInstructions) {
+// Scalar NoMask jumps are uniform within one Gen11 thread, but not across a
+// Gen12LP fused EU pair: adjacent primitives can have different flat inputs.
+// Use SIMT reconvergence for proven single-entry, straight-line selections.
+// Leave loops, calls, nested control flow and ambiguous flag definitions alone.
+static std::string fuseSafePixelBranches(const std::string &text) {
+	if (text.find("NYPIX") != std::string::npos)
+		return text;
+	std::vector<std::string> lines;
+	std::istringstream input(text);
+	for (std::string line; std::getline(input, line);)
+		lines.push_back(line);
+	std::vector<std::string> code = lines;
+	for (auto &line : code)
+		line = trimRight(stripComment(line));
+	static const std::regex label(R"(^\s*(L\d+):\s*$)");
+	static const std::regex jump(R"(^\s*\(W&(~?f\d\.\d)\)\s+jmpi\s+(L\d+)\s*$)");
+	static const std::regex otherwise(R"(^\s*\(W\)\s+jmpi\s+(L\d+)\s*$)");
+	static const std::regex compare(R"(^\s*\(W\)\s+cmp\s+\((8|16)\|M0\)\s+\(\w+\)(f\d\.\d)\s+null\S*\s+(\S+)\s+(\S+)\s*$)");
+	static const std::regex flagWrite(R"((\)\s*\([a-z]+\)f\d\.\d|\)\s+f\d\.\d<|\s+f\d\.\d<))");
+	static const std::regex flow(R"(\b(jmpi|if|else|endif|while|brc|brd|call|calla|ret|goto|join|halt)\b)");
+	static const std::regex reference(R"(\bL\d+\b)");
+	static const std::regex immediate(R"(^-?(0x[0-9a-fA-F]+|\d+(\.\d+)?)(:\w+)?$)");
+	auto scalar = [&](const std::string &s) {
+		return s.find("<0;1,0>") != std::string::npos || std::regex_match(s, immediate);
+	};
+	std::map<std::string, size_t> labels;
+	std::map<std::string, std::vector<size_t>> refs;
+	for (size_t i = 0; i < lines.size(); i++) {
+		std::smatch m;
+		if (std::regex_match(code[i], m, label)) {
+			labels[m[1]] = i;
+			continue;
+		}
+		for (std::sregex_iterator it(code[i].begin(), code[i].end(), reference), end; it != end; ++it)
+			refs[it->str()].push_back(i);
+	}
+	static const std::regex execution(R"(\((\d+)\|M(\d+)\))");
+	static const std::regex simtIf(R"(^\s*(\([^)]*\)\s*)?if\s+\()");
+	static const std::regex simtEnd(R"(^\s*endif\s+\()");
+	static const std::regex noMask(R"(^\s*\(W\)\s*)");
+	static const std::regex noMaskPred(R"(^\s*\(W&([^)]*)\))");
+	std::vector<unsigned> depth(lines.size());
+	unsigned level = 0;
+	for (size_t i = 0; i < code.size(); i++) {
+		depth[i] = level;
+		if (std::regex_search(code[i], simtIf))
+			++level;
+		else if (std::regex_search(code[i], simtEnd) && level)
+			--level;
+	}
+	std::map<size_t, std::string> replace, after;
+	for (size_t i = 0; i < lines.size(); i++) {
+		std::smatch j;
+		if (depth[i] || !std::regex_match(code[i], j, jump))
+			continue;
+		const std::string pred = j[1], target = j[2];
+		const auto t = labels.find(target);
+		if (t == labels.end() || t->second <= i)
+			continue;
+		// The last flag writer must broadcast a scalar comparison to every
+		// channel of the selected width. A label is also a possible entry.
+		unsigned width = 0;
+		for (size_t k = i; k-- > 0;) {
+			std::smatch c;
+			if (std::regex_match(code[k], c, compare)) {
+				const std::string flag = pred[0] == '~' ? pred.substr(1) : pred;
+				if (c[2] == flag && scalar(c[3]) && scalar(c[4]))
+					width = std::stoul(c[1]);
+				break;
+			}
+			if (std::regex_match(code[k], label) || std::regex_search(code[k], flow) || std::regex_search(code[k], flagWrite))
+				break;
+		}
+		if (!width)
+			continue;
+		size_t end = t->second, tail = t->second;
+		while (tail > i + 1 && (code[tail - 1].empty() || std::regex_match(code[tail - 1], label)))
+			--tail;
+		std::smatch e;
+		const bool hasElse = tail > i + 1 && std::regex_match(code[tail - 1], e, otherwise);
+		if (hasElse) {
+			const auto entry = labels.find(e[1]);
+			if (entry == labels.end() || entry->second <= t->second)
+				continue;
+			end = entry->second;
+		}
+		bool safe = true;
+		for (size_t k = i + 1; k <= end && safe; k++) {
+			std::smatch ex;
+			if (k < end && std::regex_search(code[k], ex, execution) && std::stoul(ex[1]) + std::stoul(ex[2]) > width)
+				safe = false;
+			if (k < end && code[k].find("EOT") != std::string::npos)
+				safe = false;
+			if (k < end && std::regex_search(code[k], flow) && !(hasElse && k == tail - 1))
+				safe = false;
+			std::smatch l;
+			if (std::regex_match(code[k], l, label))
+				for (size_t from : refs[l[1]])
+					if (from != i && !(hasElse && from == tail - 1))
+						safe = false;
+		}
+		if (!safe)
+			continue;
+		const std::string w = " (" + std::to_string(width) + "|M0) ";
+		const std::string done = "NYPIX" + std::to_string(i), endif = "NYPIXEND" + std::to_string(i);
+		const std::string inverse = pred[0] == '~' ? pred.substr(1) : "~" + pred;
+		// IF's JIP is the first instruction of the else body, after ELSE.
+		replace[i] = "(" + inverse + ") if" + w + (hasElse ? target : endif) + " " + endif;
+		// SIMT keeps a masked-off fused partner at the same IP. Its old
+		// NoMask instructions must now respect the selection's execution mask.
+		for (size_t k = i + 1; k < end; k++)
+			replace[k] = std::regex_replace(std::regex_replace(lines[k], noMask, "        "), noMaskPred, "($1)");
+		if (hasElse)
+			replace[tail - 1] = "else" + w + endif + " " + endif;
+		after[end] = endif + ":\nendif" + w + done + "\n" + done + ":";
+		i = end;
+	}
+	if (replace.empty())
+		return text;
+	std::string out;
+	for (size_t i = 0; i < lines.size(); i++) {
+		out += (replace.count(i) ? replace[i] : lines[i]) + "\n";
+		if (after.count(i))
+			out += after[i] + "\n";
+	}
+	return out;
+}
+
+std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore, int keepInstructions, bool pixelShader) {
 	std::vector<std::string> lines;
 	std::stringstream ss(gen11);
 	for (std::string l; std::getline(ss, l);)
@@ -679,11 +807,11 @@ std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::
 	// the kernel driver then dispatches them unfused (see the header).
 	if (calls)
 		out.replace(0, out.find('\n'), "(W)     mov (8|M0)               r127.0<1>:ud  r127.0<8;8,1>:ud {Compacted}");
-	return out;
+	return pixelShader ? fuseSafePixelBranches(out) : out;
 }
 
 bool nyTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, std::string &err, std::string *gen12Text,
-                      bool dropDbg0, std::vector<uint32_t> *offsets) {
+                      bool dropDbg0, std::vector<uint32_t> *offsets, bool pixelShader) {
 	iga_context_t c11 = nullptr, c12 = nullptr;
 	iga_context_options_t o11 = IGA_CONTEXT_OPTIONS_INIT(IGA_GEN11), o12 = IGA_CONTEXT_OPTIONS_INIT(IGA_GEN12p1);
 	bool ok = false;
@@ -714,7 +842,7 @@ bool nyTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, s
 				marks.push_back(want == inLen ? -1 : index);
 				keep = std::max(keep, want == inLen ? index : index + 1);
 			}
-		const std::string g12 = nyTranslateText(text, dropDbg0, marks, keep);
+		const std::string g12 = nyTranslateText(text, dropDbg0, marks, keep, pixelShader && !offsets);
 		if (gen12Text)
 			*gen12Text = g12;
 		iga_assemble_options_t aopts = IGA_ASSEMBLE_OPTIONS_INIT();
