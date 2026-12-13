@@ -1178,12 +1178,15 @@ bool TglAccel::vfCommitPageTablesForTask(void *that, void *task, void *mapping)
 		"VF page-table commit cannot enter the page-table transaction");
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 	vfDeferGgttMaps();
-	const uint32_t tablePages = gVfNewTablePages;
 	const bool committed = FunctionCast(
 		vfCommitPageTablesForTask,
 		callback->oVfCommitPageTablesForTask)(that, task, mapping);
 	vfFlushGgttMaps();
-	vfRetireNewTablePages(tablePages);
+	// Existing leaf PTEs can replace cached dummy/scratch translations without
+	// allocating any table pages (most commits): an engine then keeps writing
+	// the dummy page. Retire engine translations on every commit, including a
+	// partial failure, before publishing success or rolling back.
+	vfRequireCompletedPpgttUpdate();
 	if (committed) {
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
 		return true;
@@ -1238,12 +1241,12 @@ bool TglAccel::vfUpdatePageTablesForTask(void *that, void *task, void *mapping)
 		"VF page-table update cannot enter the page-table transaction");
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 	vfDeferGgttMaps();
-	const uint32_t tablePages = gVfNewTablePages;
 	const bool updated = FunctionCast(
 		vfUpdatePageTablesForTask,
 		callback->oVfUpdatePageTablesForTask)(that, task, mapping);
 	vfFlushGgttMaps();
-	vfRetireNewTablePages(tablePages);
+	// A leaf replacement needs engine invalidation even with no new tables.
+	vfRequireCompletedPpgttUpdate();
 	IORecursiveLockUnlock(gVfPageTableUpdateLock);
 	return updated;
 }
@@ -1484,6 +1487,9 @@ void TglAccel::vfSynchronizeEachEntry(void *that, const void *source,
 		destinationVtable[0x140 / sizeof(mach_vm_address_t)]) : nullptr;
 	uint32_t keptPrivate = 0, replaced = 0;
 	uint64_t firstKept = 0, firstReplaced = 0;
+	// Missing destination hierarchy is built by mapEntry: same stale
+	// page-walk hazard as commit/update (see vfRetireNewTablePages).
+	const uint32_t tablePages = gVfNewTablePages;
 
 	const uint64_t end = range.start + range.length;
 	for (uint64_t address = range.start;
@@ -1528,6 +1534,7 @@ void TglAccel::vfSynchronizeEachEntry(void *that, const void *source,
 	using FlushGtt = void (*)(void *);
 	reinterpret_cast<FlushGtt>(
 		callback->vfFlushHardwareAfterGttUpdate)(accelerator);
+	vfRetireNewTablePages(tablePages);
 	IORecursiveLockUnlock(gVfPageTableUpdateLock);
 	if (!synchronized) {
 		vfMarkProtocolFault("VF entry synchronization failed inside void ABI");

@@ -90,14 +90,20 @@ static uint64_t gVfRcsPrologueGpuPending;
 static volatile uint32_t *gVfRcsPrologueCpu;
 static uint64_t gVfRcsPrologueGpu;
 static constexpr uint32_t kVfRcsPrologueGlOffset = 0x800;
+static constexpr uint32_t kVfRcsPrologueBatchOffset = 0x400; // batch variants (+0x400, +0xC00)
+static bool gVfRcsPrologueBatch; // all four variants fit their slots
 
 // gl: variant for contexts marked by vfIclMarkGlContext (Apple's ICL GL
 // driver). GL keeps 3D state in the context across submissions (binding
 // table pool, depth buffers set once), so the variant skips the null
 // depth/stencil/HiZ/TE and binding table pool resets.
-static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback = 0xF00) {
+// batch: variant that runs right before the batch (see vfInjectRcsPrologueIcl)
+// and leaves arbitration off for it.
+static size_t vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback = 0xF00, bool batch = false) {
 	size_t n = 0;
 	for (auto v : kRcsRingHead) b[n++] = v;
+	if (batch)
+		b[n++] = 0x04000000; // MI_ARB_ON_OFF: disable
 	if (nyKext == NYKext::ICL)
 		b[n++] = 0x02800100; // MI_ARB_CHECK: pre-parser enable (a batch may have disabled it)
 	// ICL: Gen11 has no STATE_COMPUTE_MODE, so ICL batches never set it; with
@@ -228,14 +234,16 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 			b[n++] = static_cast<uint32_t>((gVfRcsPrologueGpuPending + readback + i * 4) >> 32);
 		}
 	}
-	// ICL rings: the prologue replaces the submission's LRI CTX_CONTROL
-	// (re-enable synchronous context switch inhibit off); redo it here.
+	// ICL rings: the prologue replaces one of the submission's LRIs to
+	// CTX_CONTROL (synchronous context switch inhibit off before the ring's
+	// semaphore waits, on right before the batch); redo it here.
 	if (nyKext == NYKext::ICL) {
 		b[n++] = 0x11000001;
 		b[n++] = 0x2244;
-		b[n++] = 0x00080000;
+		b[n++] = batch ? 0x00080008 : 0x00080000;
 	}
 	b[n++] = 0x05000000; // MI_BATCH_BUFFER_END
+	return n * 4;
 }
 
 // ICL rings start with timestamp SRMs (not kRcsRingHead) after the first
@@ -292,12 +300,8 @@ static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, u
 		auto w = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
 		if (w(0) != 0x11000001 || w(1) != 0x2244 || w(2) != 0x00080000)
 			continue;
-		const uint64_t gpu = gVfRcsPrologueGpu + (gl ? kVfRcsPrologueGlOffset : 0);
-		w(1) = static_cast<uint32_t>(gpu);
-		w(2) = static_cast<uint32_t>(gpu >> 32);
-		w(0) = 0x18800001; // MI_BATCH_BUFFER_START, GGTT
-		for (uint32_t k = 0; k < 3; k++)
-			__asm__ volatile("clflush (%0)" :: "r"(&w(k)) : "memory");
+		bool paired = false;
+		uint32_t secondLri = ~0U;
 		// V411: Apple's ring follows the batch with MI_NOOP, the CS-stall flush
 		// and stamp PIPE_CONTROLs (7a000004 00104[45]98, redirected later),
 		// 0x03800000 and a final MI_NOOP. i915 rings disable arbitration from
@@ -314,6 +318,10 @@ static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, u
 				continue;
 			if (!inRange(j, 4) || r(3) != 0)
 				break;
+			const uint32_t lri = (j - 3) & (words - 1), gap = (lri - i) & (words - 1);
+			if (gap >= 3 && gap < 64 && ring[lri] == 0x11000001 && ring[(lri + 1) & (words - 1)] == 0x2244 &&
+			    ring[(lri + 2) & (words - 1)] == 0x00080008)
+				secondLri = lri;
 			for (uint32_t k = (j + 4) & (words - 1), h = 0; k != end && h < 128; k = (k + 1) & (words - 1), h++) {
 				auto t = [&](uint32_t m) -> volatile uint32_t & { return ring[(k + m) & (words - 1)]; };
 				if ((t(0) & ~0x200U) != 0x7A000004 || (t(1) & ~0x01000100U) != 0x00104498 || !inRange(k, 8) ||
@@ -323,6 +331,7 @@ static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, u
 				r(3) = 0x04000000; // MI_ARB_ON_OFF: disable
 				__asm__ volatile("clflush (%0)" :: "r"(&t(7)) : "memory");
 				__asm__ volatile("clflush (%0)" :: "r"(&r(3)) : "memory");
+				paired = true;
 				static bool logged = false;
 				if (!logged) {
 					logged = true;
@@ -332,6 +341,25 @@ static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, u
 			}
 			break;
 		}
+		// V433: arbitration must also stay off inside the batch. In GPGPU
+		// mode every walker, PIPE_CONTROL and non-pipeline command is a
+		// preemption point (PRM Vol2a MI_BATCH_BUFFER_START), so GuC switched
+		// Geekbench's contexts between a walker and its flush; the walker's
+		// last writes then went through the next context's PPGTT into another
+		// task's pages at the same VA (noise stripes in WindowServer
+		// surfaces). The ring's semaphore waits before the batch must stay
+		// preemptible (waiting on a context that cannot run deadlocks into
+		// GuC resets), so the prologue variant that disables arbitration
+		// replaces the second CTX_CONTROL LRI, right before the batch, and
+		// arbitration comes back with the V411 enable after the stamp.
+		const bool batch = gVfRcsPrologueBatch && paired && secondLri != ~0U;
+		const uint64_t gpu = gVfRcsPrologueGpu + (gl ? kVfRcsPrologueGlOffset : 0) + (batch ? kVfRcsPrologueBatchOffset : 0);
+		auto at = [&](uint32_t k) -> volatile uint32_t & { return ring[((batch ? secondLri : i) + k) & (words - 1)]; };
+		at(1) = static_cast<uint32_t>(gpu);
+		at(2) = static_cast<uint32_t>(gpu >> 32);
+		at(0) = 0x18800001; // MI_BATCH_BUFFER_START, GGTT
+		for (uint32_t k = 0; k < 3; k++)
+			__asm__ volatile("clflush (%0)" :: "r"(&at(k)) : "memory");
 		__asm__ volatile("mfence" ::: "memory");
 		return;
 	}
@@ -468,9 +496,24 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 			bzero(cpu, PAGE_SIZE);
 			gVfRcsPrologueGpuPending = gpu;
 			gVfRcsPrologueCpu = cpu;
-			vfBuildRcsPrologue(cpu);
-			if (nyKext == NYKext::ICL)
-				vfBuildRcsPrologue(cpu + kVfRcsPrologueGlOffset / 4, true, 0xF80);
+			size_t size = vfBuildRcsPrologue(cpu);
+			if (nyKext == NYKext::ICL) {
+				// Slots: plain 0x000, batch 0x400, GL 0x800, GL batch 0xC00,
+				// register readback 0xF00.
+				const size_t batchSize = vfBuildRcsPrologue(cpu + kVfRcsPrologueBatchOffset / 4, false, 0xF40, true);
+				const size_t glSize = vfBuildRcsPrologue(cpu + kVfRcsPrologueGlOffset / 4, true, 0xF80);
+				const size_t glBatchSize = vfBuildRcsPrologue(cpu + (kVfRcsPrologueGlOffset + kVfRcsPrologueBatchOffset) / 4, true, 0xFC0, true);
+				gVfRcsPrologueBatch = size <= kVfRcsPrologueBatchOffset && batchSize <= kVfRcsPrologueBatchOffset &&
+					glSize <= kVfRcsPrologueBatchOffset && glBatchSize <= 0xF00 - kVfRcsPrologueGlOffset - kVfRcsPrologueBatchOffset;
+				if (!gVfRcsPrologueBatch) {
+					// Overlapping slots: rebuild the plain variants intact.
+					bzero(cpu, PAGE_SIZE);
+					size = vfBuildRcsPrologue(cpu);
+					vfBuildRcsPrologue(cpu + kVfRcsPrologueGlOffset / 4, true, 0xF80);
+				}
+				SYSLOG("nyellow", "V433: RCS prologue sizes 0x%zx/0x%zx/0x%zx/0x%zx, batch variants %s", size, batchSize, glSize,
+				       glBatchSize, gVfRcsPrologueBatch ? "on" : "OFF");
+			}
 			for (size_t i = 0; i < PAGE_SIZE; i += 64)
 				__asm__ volatile("clflush (%0)" :: "r"(reinterpret_cast<uint8_t *>(cpu) + i) : "memory");
 			__asm__ volatile("mfence" ::: "memory");
