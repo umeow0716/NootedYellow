@@ -490,12 +490,13 @@ void translateBuiltins(uint64_t slide) {
 
 // The 3D init state flag (bit 0 of the context's encoder flags) is cleared
 // once render/blit encoders wrote the one-time 3D state (URB/push constant
-// allocation, drawing rectangle, GS, WM_HZ_OP, VF statistics, ...):
-// IGAccelRenderCommandEncoder::initialize and ::pauseEncoding,
-// IGAccelBlitCommandEncoder::preparePipeline. On the Gen12 VF later
-// submissions then lose their first draw (primitives dropped). Keep the flag
-// set so every encoder writes it (andw $-2,(%rax) -> 4-byte NOP).
-constexpr uint64_t kClearInitFlag[] {0x7ffb0c9ba065, 0x7ffb0c9c7bf5, 0x7ffb0ca00d8f};
+// allocation, drawing rectangle, GS, WM_HZ_OP, VF statistics, ...).
+// Keep it set at the render encoder's initialize and pauseEncoding sites
+// so later render submissions on the Gen12 VF don't lose their first draw.
+// Leave the blit encoder's clear intact. Mipmap generation can prepare
+// several blits in one command stream, and keeping the flag set re-emits
+// initializeHWState on each call until it runs past the command buffer.
+constexpr uint64_t kClearInitFlag[] {0x7ffb0c9ba065, 0x7ffb0c9c7bf5};
 void keepRenderInitState(uint64_t slide) {
 	if (getenv("NYMTL_NOINIT"))
 		return;
