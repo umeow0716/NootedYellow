@@ -352,7 +352,7 @@ namespace {
 		uint32_t reserved = 0; // NOOPs before this index belong to dsShift
 		uint32_t crumbSerial = 0, crumbs = 0; // V407
 		uint32_t vfeAt = ~0U; // the last MEDIA_VFE_STATE
-		bool unfused = false;
+		bool vfeUnfused = false;
 		// Binding table pool on (Apple's GL driver): binding table pointers are
 		// relative to the pool, not Surface State Base, so fixPitch cannot read
 		// them; GL's texture pitch is fixed at the source by the front bundle.
@@ -837,6 +837,8 @@ namespace {
 						SYSLOG("nyellow", "ICLSCRATCH: %s ctx=%u VFE %08x %08x %08x %08x", self, id, batch[k + 1], batch[k + 2], batch[k + 3], batch[k + 4]);
 					}
 					vfeAt = k;
+					// Each MEDIA_VFE_STATE replaces the previous fusion setting.
+					vfeUnfused = (batch[k + 3] & 0x40) != 0;
 				}
 				bool pcDone = false;
 				if (renderEngine && op == 0x7A00 && cl == 6) {
@@ -989,10 +991,10 @@ namespace {
 							const uint32_t n = ++noVfe;
 							if (!(n & (n - 1)))
 								SYSLOG("nyellow", "ICLFUSE: ctx=%u kernel %x calls functions but the batch has no VFE state (#%u)", id, idd[0], n);
-						} else if (!(batch[vfeAt + 3] & 0x40) && !unfused) {
-							unfused = true;
+						} else if (!vfeUnfused) {
 							if (!rewrite(vfeAt + 3, batch[vfeAt + 3] | 0x40))
 								return false;
+							vfeUnfused = true;
 						}
 					}
 					if (surfaceBase) {
