@@ -6,6 +6,7 @@
 #include "iga.h"
 #include <regex>
 #include <set>
+#include <bitset>
 #include <map>
 #include <sstream>
 #include <algorithm>
@@ -208,9 +209,15 @@ Span operandSpan(const std::string &op, int exec, bool dst) {
 // Intervals crossing a backward branch are stretched over the whole loop.
 struct Liveness {
 	int lo[128], hi[128];
-	Liveness(const std::vector<std::string> &lines) {
+	// Per line: registers read (or partially written) and fully written;
+	// stop marks labels, control flow, EOT and unparsed lines.
+	std::vector<std::bitset<128>> reads, kills;
+	std::vector<bool> stop;
+	Liveness(const std::vector<std::string> &lines) : reads(lines.size()), kills(lines.size()), stop(lines.size(), false) {
 		std::fill(lo, lo + 128, -1);
 		std::fill(hi, hi + 128, -1);
+		static const std::regex flow(R"(^\s*(?:\([^)]*\)\s*)?(?:jmpi|goto|join|if|else|endif|while|break|cont|halt|call|calla|ret|brc|brd)\b.*)");
+		static const std::regex labelLine(R"(^\s*L\d+:.*)");
 		static const std::regex instr(R"(^\s*(\([^)]*\)\s*)?([a-z][\w.]*)\s+\((\d+)\|M\d+\)\s*(?:\([a-z]+\)f\d\.\d\s+)?(.*?)\s*(\{[^}]*\})?\s*$)");
 		static const std::regex labelDef(R"(^\s*(L\d+):\s*$)");
 		static const std::regex labelUse(R"(\b(L\d+)\b)");
@@ -225,6 +232,8 @@ struct Liveness {
 				if (lo[r] < 0)
 					lo[r] = kill ? i : 0;
 				hi[r] = i;
+				if (i < static_cast<int>(reads.size()))
+					(kill && !reads[i][r] ? kills[i] : reads[i]).set(r);
 			}
 		};
 		std::vector<std::pair<int, int>> loops;
@@ -232,6 +241,8 @@ struct Liveness {
 			const int i = static_cast<int>(idx);
 			const std::string l = stripComment(lines[idx]);
 			std::smatch m;
+			if (std::regex_match(l, flow) || std::regex_match(l, labelLine) || lines[idx].find("EOT") != std::string::npos)
+				stop[idx] = true;
 			if (std::regex_match(l, m, kSendRe())) {
 				auto toks = split(m[4]);
 				if (toks.size() < 4)
@@ -250,7 +261,7 @@ struct Liveness {
 				std::vector<int> spans {rlen, mlen};
 				if (regs.size() == 3)
 					spans.push_back(xlen);
-				const bool pred = m[1].str().find('(') != std::string::npos;
+				const bool pred = m[1].str().find('f') != std::string::npos;
 				// Sources first: a register read and written by one send stays live-in.
 				for (size_t k = 1; k < regs.size() && k < spans.size(); k++) {
 					std::smatch rm;
@@ -273,6 +284,7 @@ struct Liveness {
 					loops.push_back({t->second, i});
 			}
 			if (!std::regex_match(l, m, instr)) {
+				stop[idx] = true;
 				// Unknown form: every rN it names is live across the whole kernel.
 				static const std::regex grf(R"(\br(\d+)\b)");
 				for (std::sregex_iterator it(l.begin(), l.end(), grf), end; it != end; ++it) {
@@ -283,7 +295,8 @@ struct Liveness {
 				continue;
 			}
 			const int exec = std::stoi(m[3]);
-			const bool pred = m[1].matched && m[1].length();
+			// (W) alone is NoMask, not a predicate: it writes every channel.
+			const bool pred = m[1].matched && m[1].str().find('f') != std::string::npos;
 			auto ops = split(m[4]);
 			// Branch/label operands and non-GRF operands produce empty spans.
 			for (size_t k = 1; k < ops.size(); k++) {
@@ -318,7 +331,21 @@ struct Liveness {
 					}
 		}
 	}
-	bool liveAt(int r, int i) const { return lo[r] >= 0 && lo[r] <= i && i <= hi[r]; }
+	bool liveAt(int r, int i) const {
+		if (!(lo[r] >= 0 && lo[r] <= i && i <= hi[r]))
+			return false;
+		// Dead anyway if, straight after line i in the same block, the next
+		// access is a full write: every path from i passes that write first.
+		if (i < 0 || i >= static_cast<int>(reads.size()) || reads[i][r] || kills[i][r])
+			return true;
+		for (size_t j = i + 1; j < reads.size() && !stop[j]; j++) {
+			if (reads[j][r])
+				return true;
+			if (kills[j][r])
+				return false;
+		}
+		return true;
+	}
 };
 
 struct Ctx {
@@ -343,7 +370,7 @@ struct Ctx {
 				return r;
 			}
 		}
-		throw Fail {"no free GRF"};
+		throw Fail {"no free GRF at line " + std::to_string(cur)};
 	}
 };
 
@@ -405,9 +432,13 @@ std::string convert(const std::string &line, Ctx &ctx) {
 	if (std::regex_match(s, label))
 		return s;
 	std::smatch m;
-	static const std::regex a0Write(R"(^\s*(?:\(W\)\s*)?mov\s+\(1\|M0\)\s+a0\.(\d+)<1>:ud\s+(0x[0-9A-Fa-f]+):ud.*)");
+	static const std::regex a0Write(R"(^\s*(?:\(W\)\s*)?mov\s+\(1\|M0\)\s+a0\.(\d+)<1>:ud\s+(0x[0-9A-Fa-f]+):u?[dw]\b.*)");
+	// Bindless sampler/surface: a0 = surface state offset (64-byte aligned,
+	// so its low bits are zero) + immediate SFID/length bits.
+	static const std::regex a0Add(
+	    R"(^\s*(?:\(W\)\s*)?add\s+\(1\|M0\)\s+a0\.(\d+)<1>:ud\s+r\d+\.\d+<0;1,0>:ud\s+(0x[0-9A-Fa-f]+):ud\b.*)");
 	static const std::regex a0Any(R"(^\s*(?:\([^)]*\)\s*)?\w+(?:\.\w+)?\s+\([^)]*\)\s+a0\.(\d+).*)");
-	if (std::regex_match(s, m, a0Write) && std::stoi(m[1]) < 16)
+	if ((std::regex_match(s, m, a0Write) || std::regex_match(s, m, a0Add)) && std::stoi(m[1]) < 16)
 		ctx.a0[std::stoi(m[1])] = static_cast<long>(std::stoul(m[2], nullptr, 16));
 	else if (std::regex_match(s, m, a0Any) && std::stoi(m[1]) < 16)
 		ctx.a0[std::stoi(m[1])] = -1; // written some other way
@@ -418,18 +449,21 @@ std::string convert(const std::string &line, Ctx &ctx) {
 		return "(W)     sync.bar                             null";
 	if (std::regex_match(s, m, trailOpts))
 		s = trimRight(m[1]) + fixOpts(m[2]);
-	static const std::regex smov(R"(^\s*(\(W\)\s*)?smov\s+(\((8|16)\|M(0|8|16|24)\))\s+(r\[a0\.\d+\]<1>:\w+)\s+(\S+)\s+(0x[0-9A-Fa-f]+|\d+):uw$)");
+	static const std::regex smov(R"(^\s*(\(W\)\s*)?smov\s+(\((8|16)\|M(0|8|16|24)\))\s+(r\[a0\.\d+(?:,\s*-?\d+)?\]<1>:\w+)\s+(\S+)\s+(0x[0-9A-Fa-f]+|\d+):uw$)");
 	if (std::regex_match(s, m, smov)) {
 		const unsigned width = std::stoul(m[3]);
 		const unsigned channel = std::stoul(m[4]);
 		const unsigned mask = parseNum(m[7]);
-		if (channel % width || mask >= (1U << width))
+		// smov fuses "mov (1) flag imm" + "(flag) mov" (IGC Optimizer::createSmov):
+		// the immediate is the flag value itself, channel c enabled by bit c % 16
+		// (an M8 half uses bits 15:8), not a mask relative to the start channel.
+		if (channel % width || mask > 0xFFFF)
 			throw Fail {"unsupported smov channel mask: " + s};
 		const std::string flag = channel < 16 ? "f0.0" : "f0.1";
 		const std::string saved = "r" + std::to_string(ctx.tmp());
 		const std::string predicate = m[1].matched ? "(W&" : "(";
 		return "(W) mov (1|M0) " + saved + ".0<1>:uw " + flag + "<0;1,0>:uw\n" +
-		       "(W) mov (1|M0) " + flag + "<1>:uw " + std::to_string(mask << (channel % 16)) + ":uw\n" +
+		       "(W) mov (1|M0) " + flag + "<1>:uw " + std::to_string(mask) + ":uw\n" +
 		       predicate + "f0.0) mov " + m[2].str() + " " + m[5].str() + " " + m[6].str() + "\n" +
 		       "(W) mov (1|M0) " + flag + "<1>:uw " + saved + ".0<0;1,0>:uw";
 	}
