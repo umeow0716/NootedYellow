@@ -515,6 +515,29 @@ void keepRenderInitState(uint64_t slide) {
 		memcpy(at, kNop, sizeof(kNop));
 		mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 	}
+	// With the flag kept set, IGAccelBlitCommandEncoder::preparePipeline takes
+	// its initializeHWState branch, which jumps past the blit pipeline
+	// templates (SF, RASTER, PS_EXTRA, SBE, SBE_SWIZ, PS, ...). The blit then
+	// inherits the last render pipeline's fields: a Metal [[flat]] varying
+	// left SBE Constant Interpolation set, so the copy's texture coordinate
+	// became flat and every pixel read one texel. Continue into the template
+	// path after initializeHWState instead (it needs only rbx/r12/r15 and the
+	// dirty mask already stored at -0x30(%rbp)).
+	constexpr uint64_t kBlitInitJump = 0x7ffb0ca00167;
+	static const uint8_t kOld[5] {0xe9, 0x36, 0x06, 0x00, 0x00}, kNew[5] {0xe9, 0x80, 0x01, 0x00, 0x00};
+	auto *at = reinterpret_cast<uint8_t *>(kBlitInitJump + slide);
+	if (getenv("NYMTL_NOBLITTPL") || memcmp(at, kOld, sizeof(kOld))) {
+		os_log_error(gLog, "nymtl: blit init jump at %llx not patched (%02x %02x %02x %02x %02x, slide %llx)", kBlitInitJump, at[0], at[1],
+		             at[2], at[3], at[4], slide);
+		return;
+	}
+	const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(at) & ~0xFFFULL;
+	if (mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+		os_log_error(gLog, "nymtl: cannot make %llx writable", kBlitInitJump);
+		return;
+	}
+	memcpy(at, kNew, sizeof(kNew));
+	mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 }
 
 void hookShaderInfo(uint64_t slide) {
