@@ -348,7 +348,9 @@ const std::vector<uint8_t> *translateProgram(const uint8_t *program, uint32_t si
 	}
 	auto *g12 = new std::vector<uint8_t>;
 	std::string err;
-	if (!nyTranslateGen11(program, size, *g12, err)) {
+	// Pixel shaders: uniform scalar jumps become SIMT selections, since Gen12LP
+	// fused EU pairs may shade different primitives (AppKit rounded-rect edges).
+	if (!nyTranslateGen11(program, size, *g12, err, nullptr, false, nullptr, !strcmp(kind, "pixel"))) {
 		os_log_error(gLog, "nymtl: %{public}s shader (%u bytes) translation failed: %{public}s", kind, size, err.c_str());
 		// Keep failures for offline translator work when /var/tmp/nymtl exists.
 		char path[1024];

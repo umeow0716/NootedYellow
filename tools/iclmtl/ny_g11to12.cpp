@@ -2,6 +2,9 @@
 // Disassembles with IGA for Gen11, rewrites the text (send forms, removed
 // instruction options, Gen12LP-missing math functions) and reassembles for
 // Gen12p1 with automatic software scoreboard dependencies.
+#include <unistd.h>
+#include <cstdio>
+#include <climits>
 #include "ny_g11to12.hpp"
 #include "iga.h"
 #include <regex>
@@ -770,6 +773,345 @@ static std::string fuseSafePixelBranches(const std::string &text) {
 	return out;
 }
 
+
+// Gen12LP (TGL/RPL: Wa_1808850743) fuses EU thread pairs: both threads share
+// one IP, so a scalar "jmpi" whose condition differs between the pair sends
+// one of them down the other's path (IGC never emits jmpi on these parts,
+// visa/FlowGraph.cpp convertJmpiToGoto). Turn every jmpi into SIMT control
+// flow with a thread-uniform predicate: forward jumps become goto + join at
+// the target, backward ones while. The jmpi condition is flag bit 0, so it is
+// broadcast to every channel of the dispatch width first.
+// A further hardware bug lets the "off" EU run NoMask instructions inside
+// nested divergence (IGC SWWA.cpp "NoMask WA"): there NoMask instructions are
+// predicated on "this thread has an active channel" (flag saved in an unused
+// GRF around each straight-line run).
+// Bisecting aid: only jmpis with ordinal in [lo, hi) are rewritten.
+static long gCfLo = 0, gCfHi = LONG_MAX;
+static std::string fusedControlFlow(const std::string &text) {
+	std::vector<std::string> lines;
+	std::istringstream input(text);
+	for (std::string line; std::getline(input, line);)
+		lines.push_back(line);
+	std::vector<std::string> code = lines;
+	for (auto &line : code)
+		line = trimRight(stripComment(line));
+	if (!lines.empty() && lines[0].find(":ud") != std::string::npos) // call marker: dispatched unfused
+		return text;
+	static const std::regex label(R"(^\s*(\w+):\s*$)");
+	static const std::regex jump(R"(^\s*\(W(?:&(~?)(f\d\.\d))?\)\s+jmpi\s+(\w+)\s*(\{[^}]*\})?\s*$)");
+	static const std::regex unsupported(R"(\b(brc|brd|call|calla|ret|halt)\b)");
+	static const std::regex execution(R"(\((\d+)\|M(\d+)\))");
+	std::map<std::string, size_t> labels;
+	unsigned width = 0, eots = 0;
+	bool any = false;
+	for (size_t i = 0; i < code.size(); i++) {
+		std::smatch m;
+		if (std::regex_match(code[i], m, label)) {
+			labels[m[1]] = i;
+			continue;
+		}
+		if (code[i].find("jmpi") != std::string::npos) {
+			if (!std::regex_match(code[i], jump))
+				return text;
+			any = true;
+		}
+		if (std::regex_search(code[i], unsupported))
+			return text;
+		if (code[i].find("EOT") != std::string::npos)
+			eots++;
+		// Dispatch width from masked instructions: NoMask sends (scratch
+		// blocks) are SIMD16 even in SIMD8 kernels.
+		static const std::regex noMaskLine(R"(^\s*\(W[)&])");
+		if (!std::regex_search(code[i], noMaskLine) && std::regex_search(code[i], m, execution))
+			width = std::max<unsigned>(width, std::stoul(m[1]) + std::stoul(m[2]));
+	}
+	if (!any || eots != 1 || (width != 8 && width != 16))
+		return text;
+	struct Jump {
+		size_t at, to;
+		std::string flag;
+		bool inverse, back;
+	};
+	std::vector<Jump> jumps;
+	std::set<size_t> skipped;
+	std::set<std::string> forwardTargets;
+	for (size_t i = 0; i < code.size(); i++) {
+		std::smatch m;
+		if (!std::regex_match(code[i], m, jump))
+			continue;
+		auto t = labels.find(m[3]);
+		if (t == labels.end())
+			return text;
+		const long ordinal = static_cast<long>(jumps.size() + skipped.size());
+		if (ordinal < gCfLo || ordinal >= gCfHi) {
+			skipped.insert(i);
+			continue;
+		}
+		Jump j {i, t->second, m[2], m[1] == "~", t->second < i};
+		if (j.back && j.flag.empty())
+			return text;
+		if (!j.back)
+			forwardTargets.insert(m[3]);
+		jumps.push_back(j);
+	}
+	// Loops must be single-entry/single-exit for "while".
+	for (const auto &l : jumps)
+		if (l.back)
+			for (const auto &j : jumps) {
+				if (&j == &l)
+					continue;
+				const bool inSrc = j.at > l.to && j.at < l.at, inDst = j.to > l.to && j.to <= l.at;
+				if (inSrc != inDst)
+					return text;
+			}
+	const std::string n = std::to_string(width), w = " (" + n + "|M0) ", anyh = ".any" + n + "h";
+	// Rewrite; JIPs are filled in once all joins are placed.
+	struct Out {
+		std::string text;
+		enum Kind { Plain, Label, Goto, OurJoin, AppleJoin } kind = Plain;
+		std::string uip;
+	};
+	std::vector<Out> o;
+	static const std::regex appleJoin(R"(^\s*join\s.*)");
+	unsigned nextLabel = 0;
+	for (size_t i = 0; i < lines.size(); i++) {
+		std::smatch m;
+		if (std::regex_match(code[i], m, label)) {
+			o.push_back({lines[i], Out::Label});
+			if (forwardTargets.count(m[1]) && (i + 1 >= code.size() || !std::regex_match(code[i + 1], label)))
+				o.push_back({"join" + w + "@", Out::OurJoin});
+			continue;
+		}
+		if (std::regex_match(code[i], appleJoin)) {
+			if (o.empty() || o.back().kind != Out::Label)
+				o.push_back({"NYJ" + std::to_string(nextLabel++) + ":", Out::Label});
+			o.push_back({lines[i], Out::AppleJoin});
+			continue;
+		}
+		if (skipped.count(i) || !std::regex_match(code[i], m, jump)) {
+			o.push_back({lines[i], Out::Plain});
+			continue;
+		}
+		const std::string flag = m[2], target = m[3];
+		const bool inverse = m[1] == "~";
+		if (!flag.empty())
+			o.push_back({"(W) and" + w + "(ne)" + flag + " null<1>:uw " + flag + "<0;1,0>:uw 0x1:uw", Out::Plain});
+		const std::string pred = flag.empty() ? "" : "(" + std::string(inverse ? "~" : "") + flag + ") ";
+		if (labels[target] < i)
+			o.push_back({pred + "while" + w + target, Out::Plain});
+		else
+			o.push_back({pred + "goto" + w + "@ " + target, Out::Goto, target});
+	}
+	// A forward target with consecutive labels: the join goes after the last one.
+	for (size_t k = 0; k + 1 < o.size(); k++)
+		if (o[k].kind == Out::Label && o[k + 1].kind == Out::Label) {
+			std::smatch m;
+			std::string a = trimRight(o[k].text);
+			if (std::regex_match(a, m, label) && forwardTargets.count(m[1]) &&
+			    !(k + 2 < o.size() && o[k + 2].kind == Out::OurJoin)) {
+				size_t e = k + 1;
+				while (e + 1 < o.size() && o[e + 1].kind == Out::Label)
+					e++;
+				if (!(e + 1 < o.size() && (o[e + 1].kind == Out::OurJoin || o[e + 1].kind == Out::AppleJoin)))
+					o.insert(o.begin() + static_cast<long>(e) + 1, Out {"join" + w + "@", Out::OurJoin});
+			}
+		}
+	auto labelOf = [&](size_t k) -> std::string { // label right before line k
+		for (size_t q = k; q-- > 0;) {
+			if (o[q].kind != Out::Label)
+				break;
+			std::smatch m;
+			std::string a = trimRight(o[q].text);
+			if (std::regex_match(a, m, label))
+				return m[1];
+		}
+		return "";
+	};
+	std::vector<size_t> joins;
+	for (size_t k = 0; k < o.size(); k++)
+		if (o[k].kind == Out::OurJoin || o[k].kind == Out::AppleJoin)
+			joins.push_back(k);
+	auto nextJoin = [&](size_t k) -> long {
+		for (size_t q : joins)
+			if (q > k)
+				return static_cast<long>(q);
+		return -1;
+	};
+	std::map<std::string, size_t> outLabels;
+	for (size_t k = 0; k < o.size(); k++) {
+		std::smatch m;
+		std::string a = trimRight(stripComment(o[k].text));
+		if (o[k].kind == Out::Label && std::regex_match(a, m, label))
+			outLabels[m[1]] = k;
+	}
+	static const std::regex appleJip(R"(^(\s*(?:\([^)]*\)\s*)?(?:endif|join|goto|break|cont)\s+\(\d+\|M\d+\)\s+)(\w+)(.*)$)");
+	// The jump condition is uniform (broadcast above), so a goto either keeps
+	// every channel or parks all of them at the target: JIP = UIP, exactly
+	// like the jmpi. Chaining through the next join instead would walk into
+	// Apple's own goto/join constructs. Apple's JIPs stay untouched.
+	for (size_t k = 0; k < o.size(); k++) {
+		auto &e = o[k];
+		if (e.kind == Out::Goto) {
+			e.text.replace(e.text.find('@'), 1, e.uip);
+			continue;
+		}
+		if (e.kind == Out::OurJoin) {
+			const long q = nextJoin(k);
+			std::string jip = q >= 0 ? labelOf(static_cast<size_t>(q)) : labelOf(k);
+			if (jip.empty())
+				return text;
+			e.text.replace(e.text.find('@'), 1, jip);
+		}
+	}
+	// NoMask WA: divergence depth from goto/join, if/endif and while regions.
+	std::vector<int> delta(o.size() + 1, 0);
+	static const std::regex ifRe(R"(^\s*(\([^)]*\)\s*)?if\s.*)"), endifRe(R"(^\s*endif\s.*)");
+	static const std::regex gotoRe(R"(^\s*(\([^)]*\)\s*)?goto\s+\(\d+\|M\d+\)\s+\w+\s+(\w+).*)");
+	static const std::regex whileRe(R"(^\s*(\([^)]*\)\s*)?while\s+\(\d+\|M\d+\)\s+(\w+).*)");
+	std::vector<size_t> ifs;
+	for (size_t k = 0; k < o.size(); k++) {
+		std::smatch m;
+		std::string a = trimRight(stripComment(o[k].text));
+		if (std::regex_match(a, ifRe))
+			ifs.push_back(k);
+		else if (std::regex_match(a, endifRe) && !ifs.empty()) {
+			delta[ifs.back() + 1]++, delta[k]--;
+			ifs.pop_back();
+		} else if (std::regex_match(a, m, gotoRe)) {
+			auto t = outLabels.find(m[2]);
+			if (t != outLabels.end() && t->second > k)
+				delta[k + 1]++, delta[t->second]--;
+		} else if (std::regex_match(a, m, whileRe)) {
+			auto t = outLabels.find(m[2]);
+			if (t != outLabels.end() && t->second < k)
+				delta[t->second]++, delta[k + 1]--;
+		}
+	}
+	// A GRF no instruction touches (send payloads and regions counted wide).
+	std::set<int> used {0, 127};
+	static const std::regex grf(R"(\br(\d+)\b)");
+	for (const auto &e : o) {
+		std::string a = stripComment(e.text);
+		const bool send = a.find("send") != std::string::npos;
+		for (std::sregex_iterator it(a.begin(), a.end(), grf), end; it != end; ++it) {
+			const int r = std::stoi((*it)[1]);
+			for (int k = r; k <= std::min(127, r + (send ? 15 : 3)); k++)
+				used.insert(k);
+		}
+	}
+	int spare = -1;
+	for (int r = 126; r > 0; r--)
+		if (!used.count(r)) {
+			spare = r;
+			break;
+		}
+	static const std::regex noMask(R"(^\s*\(W(&(~?)(f\d\.\d)(\.\w+)?)?\)\s*(.*)$)");
+	static const std::regex control(R"(^\s*(\([^)]*\)\s*)?(if|else|endif|while|goto|join|jmpi|break|cont|halt|sync|nop)\b.*)");
+	std::vector<std::string> result;
+	int depth = 0;
+	for (size_t k = 0; k < o.size();) {
+		depth += delta[k];
+		std::string a = trimRight(stripComment(o[k].text));
+		auto plain = [&](size_t q) {
+			std::string b = trimRight(stripComment(o[q].text));
+			return o[q].kind == Out::Plain && !b.empty() && !std::regex_match(b, control);
+		};
+		if (spare < 0 || depth < 2 || !plain(k)) {
+			result.push_back(o[k].text);
+			k++;
+			continue;
+		}
+		// Straight-line run [k, e).
+		size_t e = k;
+		int d = depth;
+		while (e < o.size() && plain(e) && (e == k || (d += delta[e]) >= 2))
+			e++;
+		std::string span;
+		for (size_t q = k; q < e; q++)
+			span += stripComment(o[q].text) + "\n";
+		std::string fx;
+		for (const char *f : {"f1.1", "f1.0", "f0.1", "f0.0"}) {
+			const std::string whole = std::string(f).substr(0, 2);
+			if (span.find(f) == std::string::npos && !std::regex_search(span, std::regex("\\b" + whole + "(?![.\\d])")))
+				fx = f;
+			if (!fx.empty())
+				break;
+		}
+		const std::string s = "r" + std::to_string(spare);
+		bool open = false;
+		for (size_t q = k; q < e; q++) {
+			std::string b = trimRight(stripComment(o[q].text));
+			std::smatch m;
+			const bool eligible = !fx.empty() && std::regex_match(b, m, noMask) && b.find("EOT") == std::string::npos &&
+			                      b.find("dbg0") == std::string::npos;
+			if (!eligible) {
+				result.push_back(o[q].text);
+				continue;
+			}
+			if (!open) {
+				result.push_back("(W) mov (1|M0) " + s + ".0<1>:uw " + fx + "<0;1,0>:uw");
+				result.push_back("(W) mov (1|M0) " + fx + "<1>:uw 0x0:uw");
+				result.push_back("cmp" + w + "(eq)" + fx + " null<1>:uw r0.0<0;1,0>:uw r0.0<0;1,0>:uw");
+				open = true;
+			}
+			const std::string rest = m[5];
+			static const std::regex opRe(R"(^(\w+)(?:\.\w+)?\s+\((\d+)\|M(\d+)\)\s*(?:\((\w+)\)(f\d\.\d))?.*)");
+			std::smatch op;
+			if (!std::regex_match(rest, op, opRe) || op[1].str().rfind("sel", 0) == 0 || op[1] == "csel") {
+				result.push_back(o[q].text); // sel: a predicate would pick the source, not enable it
+				continue;
+			}
+			const auto esc = [](const std::string &f) { return std::regex_replace(f, std::regex("\\."), "\\."); };
+			if (m[1].matched) {
+				// Predicated: clear (or set, if inverted) the predicate on the off thread only.
+				const std::string fy = m[3];
+				result.push_back("(W) mov (1|M0) " + s + ".1<1>:uw " + fy + "<0;1,0>:uw");
+				result.push_back("(W&~" + fx + anyh + ") mov (1|M0) " + fy + "<1>:uw " + (m[2] == "~" ? "0xFFFF" : "0x0") + ":uw");
+				result.push_back(o[q].text);
+				result.push_back("(W&~" + fx + anyh + ") mov (1|M0) " + fy + "<1>:uw " + s + ".1<0;1,0>:uw");
+				continue;
+			}
+			if (!op[5].matched) {
+				result.push_back("(W&" + fx + anyh + ") " + rest);
+				continue;
+			}
+			// Conditional modifier: Gen12 needs the predicate on the same flag.
+			// Use that flag as the active mask, then restore the bits the
+			// instruction does not write (and the whole flag on the off thread).
+			const std::string fz = op[5];
+			std::string body = std::regex_replace(rest, std::regex("\\b" + esc(fz) + "<0;1,0>"), s + ".1<0;1,0>");
+			if (std::regex_search(body, std::regex("\\b" + esc(fz) + "<"))) {
+				result.push_back(o[q].text);
+				continue;
+			}
+			result.push_back("(W) mov (1|M0) " + s + ".1<1>:uw " + fz + "<0;1,0>:uw");
+			result.push_back("(W) mov (1|M0) " + fz + "<1>:uw " + fx + "<0;1,0>:uw");
+			result.push_back("(W&" + fz + anyh + ") " + body);
+			const unsigned ex = std::stoul(op[2]), at = std::stoul(op[3]);
+			const unsigned mask = (ex >= 16 ? 0xFFFFu : ((1u << ex) - 1) << at) & 0xFFFFu;
+			if (mask != 0xFFFFu) {
+				char hi[16], lo[16];
+				snprintf(hi, sizeof(hi), "0x%X", mask);
+				snprintf(lo, sizeof(lo), "0x%X", ~mask & 0xFFFFu);
+				result.push_back("(W) mov (1|M0) " + s + ".2<1>:uw " + fz + "<0;1,0>:uw");
+				result.push_back("(W) and (1|M0) " + s + ".2<1>:uw " + s + ".2<0;1,0>:uw " + hi + ":uw");
+				result.push_back("(W) and (1|M0) " + s + ".3<1>:uw " + s + ".1<0;1,0>:uw " + lo + ":uw");
+				result.push_back("(W) or (1|M0) " + fz + "<1>:uw " + s + ".2<0;1,0>:uw " + s + ".3<0;1,0>:uw");
+			}
+			result.push_back("(W&~" + fx + anyh + ") mov (1|M0) " + fz + "<1>:uw " + s + ".1<0;1,0>:uw");
+		}
+		if (open)
+			result.push_back("(W) mov (1|M0) " + fx + "<1>:uw " + s + ".0<0;1,0>:uw");
+		for (size_t q = k + 1; q < e; q++)
+			depth += delta[q];
+		k = e;
+	}
+	std::string out;
+	for (auto &l : result)
+		out += l + "\n";
+	return out;
+}
+
 std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore, int keepInstructions, bool pixelShader) {
 	std::vector<std::string> lines;
 	std::stringstream ss(gen11);
@@ -841,7 +1183,29 @@ std::string nyTranslateText(const std::string &gen11, bool dropDbg0, const std::
 	// the kernel driver then dispatches them unfused (see the header).
 	if (calls)
 		out.replace(0, out.find('\n'), "(W)     mov (8|M0)               r127.0<1>:ud  r127.0<8;8,1>:ud {Compacted}");
-	return pixelShader ? fuseSafePixelBranches(out) : out;
+	if (!pixelShader)
+		return out;
+	// $NY_FUSED_CF, or /var/tmp/nymtl/fusedcf for daemons (no environment).
+	// The file may hold "minLines maxLines jmpiLo jmpiHi" to bisect which
+	// shaders (by size) and which jumps (by ordinal) break.
+	static const bool fusedCf = getenv("NY_FUSED_CF") || access("/var/tmp/nymtl/fusedcf", F_OK) == 0;
+	static long cfMin = 0, cfMax = LONG_MAX;
+	static const bool cfLimits = [] {
+		if (FILE *f = fopen("/var/tmp/nymtl/fusedcf", "r")) {
+			if (fscanf(f, "%ld %ld %ld %ld", &cfMin, &cfMax, &gCfLo, &gCfHi) < 0)
+				cfMin = 0;
+			fclose(f);
+		}
+		return true;
+	}();
+	(void)cfLimits;
+	long nLines = std::count(out.begin(), out.end(), '\n');
+	if (fusedCf && nLines >= cfMin && nLines <= cfMax) {
+		std::string cf = fusedControlFlow(out);
+		if (cf != out)
+			return cf;
+	}
+	return fuseSafePixelBranches(out);
 }
 
 bool nyTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, std::string &err, std::string *gen12Text,
